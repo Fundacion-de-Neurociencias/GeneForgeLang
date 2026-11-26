@@ -1,13 +1,37 @@
 """RFdiffusion plugin for de novo protein design (GFL design block)."""
 
 import logging
+import os
 from typing import Any
-
-import torch
 
 from geneforgelang.plugins.interfaces import DesignCandidate, EntityType, GeneratorPlugin
 
 logger = logging.getLogger(__name__)
+
+VALID_DEVICES = ("auto", "cuda", "cpu")
+"""Accepted values for the 'device' key of a protein_design block."""
+
+DEFAULT_DEVICE = "auto"
+
+
+def _detect_accelerators() -> tuple[bool, bool]:
+    """Report which accelerators torch can see, as ``(cuda, mps)``.
+
+    torch is an optional dependency here: it is only needed to probe the
+    hardware. When it is missing there is nothing to probe, so both answers
+    are False and RFdiffusion runs on CPU.
+    """
+
+    try:
+        import torch
+    except ImportError:
+        logger.debug("torch is not installed; assuming no CUDA/MPS device.")
+        return False, False
+
+    mps_backend = getattr(torch.backends, "mps", None)
+    mps = bool(mps_backend is not None and mps_backend.is_available())
+
+    return bool(torch.cuda.is_available()), mps
 
 
 class RFdiffusionPlugin(GeneratorPlugin):
@@ -25,27 +49,88 @@ class RFdiffusionPlugin(GeneratorPlugin):
     def supported_entities(self) -> list[EntityType]:
         return [EntityType.PROTEIN_SEQUENCE]
 
-    def _resolve_device(self, requested_device: str) -> str:
-        """Resolve requested device, falling back to CPU if GPU is unavailable."""
+    def _resolve_device(self, requested_device: str) -> dict[str, Any]:
+        """Resolve the requested device against the hardware actually available.
 
-        if requested_device not in ("cpu", "gpu"):
+        Returns a dict with the resolved device plus the provenance of that
+        decision, so it can be stored in each candidate's metadata:
+
+        - ``device``: what RFdiffusion will actually run on ('cuda' or 'cpu')
+        - ``requested_device``: what the user asked for
+        - ``device_fallback``: True when a GPU was explicitly requested but
+          none was available, so the run silently degraded to CPU
+        """
+
+        if requested_device not in VALID_DEVICES:
             raise ValueError(
                 f"Invalid device for RFdiffusion: {requested_device!r}. "
-                "Expected 'cpu' or 'gpu'."
+                f"Expected one of: {', '.join(VALID_DEVICES)}."
             )
 
         if requested_device == "cpu":
-            return "cpu"
+            return {
+                "device": "cpu",
+                "requested_device": "cpu",
+                "device_fallback": False,
+            }
 
-        if torch.cuda.is_available():
-            return "cuda"
+        cuda_available, mps_available = _detect_accelerators()
 
-        logger.warning(
-            "GPU requested for RFdiffusion, but no GPU is available. "
-            "Falling back to CPU."
+        if cuda_available:
+            return {
+                "device": "cuda",
+                "requested_device": requested_device,
+                "device_fallback": False,
+            }
+
+        # No CUDA device. On Apple Silicon torch may still report an MPS
+        # backend, but RFdiffusion cannot use it, so mention it explicitly
+        # to avoid the "I do have a GPU" confusion.
+        mps_note = ""
+        if mps_available:
+            mps_note = (
+                " An Apple Metal (MPS) device was detected, but RFdiffusion "
+                "does not support it and cannot use it."
+            )
+
+        if requested_device == "cuda":
+            logger.warning(
+                "CUDA was explicitly requested for RFdiffusion, but no CUDA device "
+                "is available. Falling back to CPU, which is considerably slower.%s",
+                mps_note,
+            )
+            return {
+                "device": "cpu",
+                "requested_device": "cuda",
+                "device_fallback": True,
+            }
+
+        logger.info(
+            "No CUDA device available; RFdiffusion will run on CPU.%s", mps_note
         )
+        return {
+            "device": "cpu",
+            "requested_device": "auto",
+            "device_fallback": False,
+        }
 
-        return "cpu"
+    def _build_subprocess_env(
+        self, device: str, base_env: dict[str, str] | None = None
+    ) -> dict[str, str]:
+        """Build the environment for the RFdiffusion subprocess.
+
+        Pins the DGL backend so the run does not depend on each user's
+        ``~/.dgl/config.json``, and hides any CUDA device when running on CPU
+        so RFdiffusion cannot pick one up behind our back.
+        """
+
+        env = dict(os.environ if base_env is None else base_env)
+        env["DGLBACKEND"] = "pytorch"
+
+        if device == "cpu":
+            env["CUDA_VISIBLE_DEVICES"] = ""
+
+        return env
 
     def generate(
         self,
@@ -70,8 +155,8 @@ class RFdiffusionPlugin(GeneratorPlugin):
         motifs = kwargs.get("motifs")
         length = kwargs.get("length")
 
-        requested_device = kwargs.get("device", "gpu")
-        device = self._resolve_device(requested_device)
+        device_info = self._resolve_device(kwargs.get("device", DEFAULT_DEVICE))
+        device = device_info["device"]
 
         logger.info(
             f"RFdiffusionPlugin: generating {count} candidates, "
@@ -81,7 +166,8 @@ class RFdiffusionPlugin(GeneratorPlugin):
 
         # TODO: sustituir este bloque por la llamada real al binario/script
         # de RFdiffusion, pasando mode, input_pdb, motifs, length,
-        # constraints y device según corresponda.
+        # constraints y device según corresponda. El entorno del subproceso
+        # se construye con _build_subprocess_env(device).
 
         candidates = []
 
@@ -101,8 +187,7 @@ class RFdiffusionPlugin(GeneratorPlugin):
                         "design_index": i,
                         "input_pdb": input_pdb,
                         "motifs": motifs,
-                        "requested_device": requested_device,
-                        "device": device,
+                        **device_info,
                     },
                 )
             )

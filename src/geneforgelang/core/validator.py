@@ -1245,6 +1245,23 @@ class EnhancedSemanticValidator:
                 ErrorCodes.TYPE_INVALID_TYPE,
             ).add_fix("Use a contig-syntax string for motifs, e.g. '10-40/A163-181/10-40'")
 
+        # device is optional; it defaults to 'auto' in the plugin
+        if "device" in protein_config:
+            device = protein_config["device"]
+            valid_devices = {"auto", "cuda", "cpu"}
+            if not isinstance(device, str):
+                self.result.add_error(
+                    f"device must be a string, got {type(device).__name__}",
+                    ErrorCodes.TYPE_INVALID_TYPE,
+                ).add_fix(f"Use one of: {', '.join(sorted(valid_devices))}")
+            elif device not in valid_devices:
+                error = self.result.add_error(
+                    f"Unknown device '{device}' in protein_design configuration",
+                    ErrorCodes.SEMANTIC_INVALID_PARAMETER,
+                )
+                error.add_fix(f"Use one of: {', '.join(sorted(valid_devices))}")
+                error.add_context("valid_devices", sorted(valid_devices))
+
 
     def _validate_design_entity(self, entity: Any) -> None:
         """Validate the entity field in design block."""

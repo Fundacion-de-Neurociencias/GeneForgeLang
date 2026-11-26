@@ -488,6 +488,43 @@ class TestDesignValidation:
         assert len(errors) > 0
         assert any("input_pdb" in error.lower() for error in errors)
 
+    @staticmethod
+    def _unconditional_ast(protein_design_extra=None):
+        protein_design = {"mode": "unconditional", "length": 150}
+        if protein_design_extra:
+            protein_design.update(protein_design_extra)
+        return {
+            "design": {
+                "design_type": "protein_design",
+                "entity": "ProteinSequence",
+                "model": "rfdiffusion",
+                "objective": {"maximize": "diversity"},
+                "count": 10,
+                "output": "designed_candidates",
+                "protein_design": protein_design,
+            }
+        }
+
+    @pytest.mark.parametrize("device", ["auto", "cuda", "cpu"])
+    def test_protein_design_accepts_valid_device(self, device):
+        errors = validate(self._unconditional_ast({"device": device}))
+        assert not errors
+
+    def test_protein_design_device_is_optional(self):
+        errors = validate(self._unconditional_ast())
+        assert not errors
+
+    @pytest.mark.parametrize("device", ["gpu", "mps", "CUDA", "metal"])
+    def test_protein_design_rejects_unknown_device(self, device):
+        errors = validate(self._unconditional_ast({"device": device}))
+        assert len(errors) > 0
+        assert any("device" in error.lower() for error in errors)
+
+    def test_protein_design_device_must_be_string(self):
+        errors = validate(self._unconditional_ast({"device": 1}))
+        assert len(errors) > 0
+        assert any("device" in error.lower() for error in errors)
+
     def test_protein_design_unconditional_valid(self):
         ast = {
             "design": {
