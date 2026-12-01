@@ -1,0 +1,31 @@
+# CellGemma-Inspired Treatment Response & Zero-Shot Drug Context
+# Demonstrates delta_tracking_only, whole-gene vocabulary, and novel compound context.
+
+virtual_cell:
+  simulation_id: "cellgemma_egfr_resistance_01"
+  cell_type: "human_lung_adenocarcinoma"
+  target_gene_or_compound: "compound_x_egfr_t790m"
+  perturbation_type: "small_molecule_inhibition"
+  atlas_ref: "tabula_sapiens"
+  dose_or_fold_change: 0.15
+  delta_tracking_only: true
+  baseline_control_ref: "${untreated_baseline.profile}"
+  resistance_escape_pathways:
+    - "MET_amplification"
+    - "AXL_bypass_signaling"
+  gene_vocabulary_mode: "whole_gene_hgnc"
+  gene_vocabulary_size: 20000
+  is_novel_compound: true
+  compound_smiles: "COc1cc2ncnc(Nc3ccc(F)c(Cl)c3)c2cc1OCCCN1CCOCC1"
+  local_ppi_network:
+    - "EGFR"
+    - "ERBB2"
+    - "MET"
+    - "GRB2"
+    - "PIK3CA"
+  readout:
+    viability_score: 0.42
+    target_genes:
+      - "EGFR"
+      - "MET"
+      - "DUSP6"

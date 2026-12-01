@@ -1287,6 +1287,47 @@ class EnhancedSemanticValidator:
                 ErrorCodes.SEMANTIC_MISSING_REQUIRED_FIELD,
             ).add_fix("Add 'target_gene_or_compound: <gene_or_small_molecule>' to virtual_cell block")
 
+        # CellGemma-inspired treatment-delta, whole-gene vocabulary, and zero-shot drug context
+        if bool(block.get("delta_tracking_only", False)):
+            baseline_ref = str(block.get("baseline_control_ref", "")).strip()
+            if not baseline_ref:
+                self.result.add_error(
+                    "virtual_cell with delta_tracking_only=True must define 'baseline_control_ref'",
+                    ErrorCodes.SEMANTIC_MISSING_REQUIRED_FIELD,
+                ).add_fix("Provide a baseline_control_ref (e.g., '${untreated_baseline.profile}')")
+            elif baseline_ref.startswith("${"):
+                from geneforgelang.core.numeric_provenance import NumericProvenanceAuditor
+
+                if not NumericProvenanceAuditor.is_valid_reference(baseline_ref):
+                    self.result.add_error(
+                        f"Invalid baseline_control_ref handle '{baseline_ref}'",
+                        ErrorCodes.SEMANTIC_CONTRACT_MISMATCH,
+                    ).add_fix("Use a valid '${step.output}' reference handle")
+
+        if "gene_vocabulary_size" in block:
+            try:
+                vocab_size = int(block["gene_vocabulary_size"])
+                if vocab_size <= 0:
+                    raise ValueError
+            except (TypeError, ValueError):
+                self.result.add_error(
+                    "virtual_cell 'gene_vocabulary_size' must be a positive integer",
+                    ErrorCodes.SEMANTIC_INVALID_PARAMETER,
+                ).add_fix("Set gene_vocabulary_size to a positive integer (e.g., 20000)")
+
+        if bool(block.get("is_novel_compound", False)):
+            if not str(block.get("compound_smiles", "")).strip():
+                self.result.add_error(
+                    "virtual_cell with is_novel_compound=True must define 'compound_smiles'",
+                    ErrorCodes.SEMANTIC_MISSING_REQUIRED_FIELD,
+                ).add_fix("Provide the SMILES string of the novel compound in 'compound_smiles'")
+            ppi = block.get("local_ppi_network", [])
+            if not isinstance(ppi, list) or not [n for n in ppi if str(n).strip()]:
+                self.result.add_error(
+                    "virtual_cell with is_novel_compound=True must define a non-empty 'local_ppi_network'",
+                    ErrorCodes.SEMANTIC_MISSING_REQUIRED_FIELD,
+                ).add_fix("Provide target-neighborhood protein symbols in 'local_ppi_network'")
+
         # Validate perturbation_type if provided
         if "perturbation_type" in block:
             pt = str(block["perturbation_type"]).lower()
