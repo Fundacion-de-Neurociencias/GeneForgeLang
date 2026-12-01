@@ -2411,6 +2411,14 @@ class VirtualCellPerturbationContract:
     engine: str = "virtual-cell-foundation-1"
     wet_lab_clearance: bool = True
     tissue_context: str | None = None
+    delta_tracking_only: bool = False
+    baseline_control_ref: str = ""
+    resistance_escape_pathways: list[str] = field(default_factory=list)
+    gene_vocabulary_mode: str = "whole_gene_hgnc"
+    gene_vocabulary_size: int = 20000
+    is_novel_compound: bool = False
+    compound_smiles: str = ""
+    local_ppi_network: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary representation."""
@@ -2424,9 +2432,21 @@ class VirtualCellPerturbationContract:
             "readout": self.readout.to_dict(),
             "engine": self.engine,
             "wet_lab_clearance": self.wet_lab_clearance,
+            "delta_tracking_only": self.delta_tracking_only,
+            "gene_vocabulary_mode": self.gene_vocabulary_mode,
+            "gene_vocabulary_size": self.gene_vocabulary_size,
+            "is_novel_compound": self.is_novel_compound,
         }
         if self.tissue_context:
             res["tissue_context"] = self.tissue_context
+        if self.baseline_control_ref:
+            res["baseline_control_ref"] = self.baseline_control_ref
+        if self.resistance_escape_pathways:
+            res["resistance_escape_pathways"] = list(self.resistance_escape_pathways)
+        if self.compound_smiles:
+            res["compound_smiles"] = self.compound_smiles
+        if self.local_ppi_network:
+            res["local_ppi_network"] = list(self.local_ppi_network)
         return res
 
     @classmethod
@@ -2462,6 +2482,16 @@ class VirtualCellPerturbationContract:
             engine=str(data.get("engine", "virtual-cell-foundation-1")),
             wet_lab_clearance=bool(data.get("wet_lab_clearance", True)),
             tissue_context=str(data["tissue_context"]) if "tissue_context" in data else None,
+            delta_tracking_only=bool(data.get("delta_tracking_only", False)),
+            baseline_control_ref=str(data.get("baseline_control_ref", "")).strip(),
+            resistance_escape_pathways=[
+                str(p).strip() for p in data.get("resistance_escape_pathways", []) if str(p).strip()
+            ],
+            gene_vocabulary_mode=str(data.get("gene_vocabulary_mode", "whole_gene_hgnc")).strip(),
+            gene_vocabulary_size=int(data.get("gene_vocabulary_size", 20000)),
+            is_novel_compound=bool(data.get("is_novel_compound", False)),
+            compound_smiles=str(data.get("compound_smiles", "")).strip(),
+            local_ppi_network=[str(n).strip() for n in data.get("local_ppi_network", []) if str(n).strip()],
         )
 
 
