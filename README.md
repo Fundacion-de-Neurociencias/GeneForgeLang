@@ -386,6 +386,7 @@ src/geneforgelang/
 │   ├── latent_discovery.py     # Glyph SAE latent discovery & replication gate
 │   ├── sample_metadata.py      # SDRF-Proteomics sample metadata & anti-invention gate
 │   ├── cell_alignment.py       # Cross-modal cell identity & taxonomy alignment gate
+│   ├── non_canonical_na.py     # Non-canonical nucleic acid target vs. agent gate
 │   └── api.py                  # Public programmatic Python API
 ├── visualization/              # Interactive visualization instruments (GF-HelixView)
 │   └── dna_helix_viewer.py
@@ -531,6 +532,7 @@ Today 9 of 36 cases pass and 27 are listed as known failures, because the valida
 | | SDRF Sample Metadata Contract (`sample_metadata`) | [`sample_metadata_sdrf.md`](docs/geneforgelang/features/sample_metadata_sdrf.md) |
 | | Cross-Modal Cell Alignment Contract (`cell_alignment`) | [`cross_modal_cell_alignment.md`](docs/geneforgelang/features/cross_modal_cell_alignment.md) |
 | | Virtual Cell Treatment Response & Zero-Shot Drug Context (`virtual_cell`) | [`virtual_cell_treatment_response.md`](docs/geneforgelang/features/virtual_cell_treatment_response.md) |
+| | Non-Canonical Nucleic Acid Structures (`non_canonical_na`) | [`non_canonical_na_structures.md`](docs/geneforgelang/features/non_canonical_na_structures.md) |
 | | Multi-Modal SynthID Bio Watermarking | [`biosecurity_watermark.md`](docs/geneforgelang/features/biosecurity_watermark.md) |
 | **Tooling & Visualization** | GF-HelixView Dynamic 2.5D DNA Helix Explorer | [`dna_helix_viewer.md`](docs/geneforgelang/features/dna_helix_viewer.md) |
 | | Graphify Static AST & Grammar Knowledge Graph | [`graphify_static_grammar_index.md`](docs/geneforgelang/features/graphify_static_grammar_index.md) |

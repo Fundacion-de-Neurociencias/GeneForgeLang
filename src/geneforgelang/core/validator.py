@@ -184,6 +184,8 @@ class EnhancedSemanticValidator:
             "sdrf_contract",
             "cell_alignment",
             "cross_modal_cell_bridge",
+            "non_canonical_na",
+            "nc_structure",
         }
         found_blocks = set(ast.keys()) & main_blocks
 
@@ -306,6 +308,8 @@ class EnhancedSemanticValidator:
                 self._validate_sample_metadata_block(block_content)
             elif block_name in ("cell_alignment", "cross_modal_cell_bridge"):
                 self._validate_cell_alignment_block(block_content)
+            elif block_name in ("non_canonical_na", "nc_structure"):
+                self._validate_non_canonical_na_block(block_content)
             elif block_name == "pathways":
                 # Pathways are validated during collection
                 pass
@@ -3261,6 +3265,45 @@ class EnhancedSemanticValidator:
             )
 
         self._store_block_contract("cell_alignment", block)
+
+    def _validate_non_canonical_na_block(self, block: Any) -> None:
+        """Validate non_canonical_na / nc_structure block (NAR 2026 target vs. agent contract)."""
+        from geneforgelang.core.gftypes import NonCanonicalNAContract
+        from geneforgelang.core.non_canonical_na import NonCanonicalNAAuditor
+
+        if hasattr(block, "to_dict"):
+            block = block.to_dict()
+
+        if not isinstance(block, dict):
+            self.result.add_error(
+                "non_canonical_na block must be a dictionary or NonCanonicalNAContract",
+                ErrorCodes.SEMANTIC_INVALID_FIELD_TYPE,
+            ).add_fix(
+                "Format non_canonical_na as a dictionary with contract_id, structure_class, "
+                "therapeutic_role, evidence_tier, detection_method, and locus_or_sequence"
+            )
+            return
+
+        contract_id = block.get("contract_id", block.get("name"))
+        if not contract_id or not str(contract_id).strip():
+            self.result.add_error(
+                "non_canonical_na block must define a non-empty 'contract_id'",
+                ErrorCodes.SEMANTIC_MISSING_REQUIRED_FIELD,
+            ).add_fix("Provide a unique identifier string for contract_id")
+
+        contract = NonCanonicalNAContract.from_dict(block)
+        report = NonCanonicalNAAuditor.audit(contract)
+
+        for violation in report.violations:
+            self.result.add_error(
+                violation,
+                ErrorCodes.SEMANTIC_CONTRACT_MISMATCH,
+            ).add_fix(
+                "Ensure structure_class, therapeutic_role, evidence_tier, and translational gates "
+                "satisfy all non-canonical nucleic acid contract invariants"
+            )
+
+        self._store_block_contract("non_canonical_na", block)
 
     def _store_block_contract(self, block_name: str, contract: dict[str, Any]) -> None:
         """Store block contract in symbol table for compatibility checking."""

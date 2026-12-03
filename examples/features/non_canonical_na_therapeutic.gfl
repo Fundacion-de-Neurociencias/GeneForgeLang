@@ -1,0 +1,16 @@
+# Non-Canonical Nucleic Acid Structures Contract (NAR 2026)
+# Models G-quadruplex target validation with cell-based evidence and translational gates.
+
+non_canonical_na:
+  contract_id: "c9orf72_g4_target_01"
+  structure_class: "g_quadruplex"
+  therapeutic_role: "drug_target"
+  evidence_tier: "cell_based"
+  detection_method: "BG4_CUT_and_Tag_plus_NMR"
+  locus_or_sequence: "C9orf72:GGGGCC_intron1"
+  structural_selectivity_checked: true
+  target_engagement_verified: true
+  mechanistic_attribution_verified: true
+  delivery_strategy: "CNS_intrathecal_small_molecule"
+  translational_claim: true
+  artifact_ref: "${g4_screen.c9orf72_bg4_enrichment}"
