@@ -369,6 +369,7 @@ class GFLAST:
     latent_discovery: Any | None = None
     sample_metadata: Any | None = None
     cell_alignment: Any | None = None
+    non_canonical_na: Any | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -505,6 +506,10 @@ class GFLAST:
         if self.cell_alignment is not None:
             result["cell_alignment"] = (
                 self.cell_alignment.to_dict() if hasattr(self.cell_alignment, "to_dict") else self.cell_alignment
+            )
+        if self.non_canonical_na is not None:
+            result["non_canonical_na"] = (
+                self.non_canonical_na.to_dict() if hasattr(self.non_canonical_na, "to_dict") else self.non_canonical_na
             )
         if self.metadata:
             result["metadata"] = self.metadata
@@ -967,6 +972,19 @@ class GFLAST:
                 ast.cell_alignment = ca_data
             elif isinstance(ca_data, dict):
                 ast.cell_alignment = CellAlignmentContract.from_dict(ca_data)
+
+        if "non_canonical_na" in data:
+            nc_data = data["non_canonical_na"]
+            if isinstance(nc_data, NonCanonicalNAContract):
+                ast.non_canonical_na = nc_data
+            elif isinstance(nc_data, dict):
+                ast.non_canonical_na = NonCanonicalNAContract.from_dict(nc_data)
+        elif "nc_structure" in data:
+            nc_data = data["nc_structure"]
+            if isinstance(nc_data, NonCanonicalNAContract):
+                ast.non_canonical_na = nc_data
+            elif isinstance(nc_data, dict):
+                ast.non_canonical_na = NonCanonicalNAContract.from_dict(nc_data)
 
         if "metadata" in data:
             ast.metadata = dict(data["metadata"])
@@ -7701,6 +7719,133 @@ class CellAlignmentContract:
         )
 
 
+# Non-Canonical Nucleic Acid Structures Contract (NAR 2026: target vs. therapeutic agent)
+class NonCanonicalStructureClass(str, Enum):
+    """Non-canonical nucleic acid conformational classes beyond B-DNA/A-RNA."""
+
+    G_QUADRUPLEX = "g_quadruplex"
+    I_MOTIF = "i_motif"
+    TRIPLEX = "triplex"
+    R_LOOP = "r_loop"
+    Z_DNA = "z_dna"
+    Z_RNA = "z_rna"
+    JUNCTION = "junction"
+
+
+class TherapeuticRole(str, Enum):
+    """Therapeutic duality for non-canonical nucleic acid structures."""
+
+    DRUG_TARGET = "drug_target"
+    THERAPEUTIC_AGENT = "therapeutic_agent"
+
+
+class DetectionEvidenceTier(str, Enum):
+    """Biological evidence hierarchy for non-canonical structure detection."""
+
+    IN_VIVO_DIRECT = "in_vivo_direct"
+    CELL_BASED = "cell_based"
+    BIOCHEMICAL_INDIRECT = "biochemical_indirect"
+    IN_SILICO_PREDICTED = "in_silico_predicted"
+
+
+@dataclass
+class NonCanonicalNAContract:
+    """Declarative contract for non-canonical nucleic acid targets and therapeutics."""
+
+    contract_id: str
+    structure_class: NonCanonicalStructureClass | str
+    therapeutic_role: TherapeuticRole | str
+    evidence_tier: DetectionEvidenceTier | str
+    detection_method: str
+    locus_or_sequence: str
+    structural_selectivity_checked: bool = False
+    target_engagement_verified: bool = False
+    mechanistic_attribution_verified: bool = False
+    delivery_strategy: str = ""
+    translational_claim: bool = False
+    artifact_ref: ArtifactRef | dict[str, Any] | str | None = None
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Convert to dictionary representation."""
+        sc_val = (
+            self.structure_class.value
+            if isinstance(self.structure_class, NonCanonicalStructureClass)
+            else str(self.structure_class)
+        )
+        tr_val = (
+            self.therapeutic_role.value
+            if isinstance(self.therapeutic_role, TherapeuticRole)
+            else str(self.therapeutic_role)
+        )
+        ev_val = (
+            self.evidence_tier.value
+            if isinstance(self.evidence_tier, DetectionEvidenceTier)
+            else str(self.evidence_tier)
+        )
+        result: dict[str, Any] = {
+            "contract_id": self.contract_id,
+            "structure_class": sc_val,
+            "therapeutic_role": tr_val,
+            "evidence_tier": ev_val,
+            "detection_method": self.detection_method,
+            "locus_or_sequence": self.locus_or_sequence,
+            "structural_selectivity_checked": self.structural_selectivity_checked,
+            "target_engagement_verified": self.target_engagement_verified,
+            "mechanistic_attribution_verified": self.mechanistic_attribution_verified,
+            "translational_claim": self.translational_claim,
+            "metadata": dict(self.metadata),
+        }
+        if self.delivery_strategy:
+            result["delivery_strategy"] = self.delivery_strategy
+        if self.artifact_ref is not None:
+            result["artifact_ref"] = (
+                self.artifact_ref.to_dict() if hasattr(self.artifact_ref, "to_dict") else self.artifact_ref
+            )
+        return result
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> NonCanonicalNAContract:
+        """Create NonCanonicalNAContract from dictionary."""
+        raw_sc = str(data.get("structure_class", "")).strip().lower()
+        try:
+            sc: NonCanonicalStructureClass | str = NonCanonicalStructureClass(raw_sc)
+        except ValueError:
+            sc = raw_sc
+
+        raw_tr = str(data.get("therapeutic_role", "")).strip().lower()
+        try:
+            tr: TherapeuticRole | str = TherapeuticRole(raw_tr)
+        except ValueError:
+            tr = raw_tr
+
+        raw_ev = str(data.get("evidence_tier", "")).strip().lower()
+        try:
+            ev: DetectionEvidenceTier | str = DetectionEvidenceTier(raw_ev)
+        except ValueError:
+            ev = raw_ev
+
+        raw_ref = data.get("artifact_ref")
+        ref: ArtifactRef | dict[str, Any] | str | None = (
+            ArtifactRef.from_dict(raw_ref) if isinstance(raw_ref, dict) else raw_ref
+        )
+        return cls(
+            contract_id=str(data.get("contract_id", data.get("name", ""))).strip(),
+            structure_class=sc,
+            therapeutic_role=tr,
+            evidence_tier=ev,
+            detection_method=str(data.get("detection_method", "")).strip(),
+            locus_or_sequence=str(data.get("locus_or_sequence", "")).strip(),
+            structural_selectivity_checked=bool(data.get("structural_selectivity_checked", False)),
+            target_engagement_verified=bool(data.get("target_engagement_verified", False)),
+            mechanistic_attribution_verified=bool(data.get("mechanistic_attribution_verified", False)),
+            delivery_strategy=str(data.get("delivery_strategy", "")).strip(),
+            translational_claim=bool(data.get("translational_claim", False)),
+            artifact_ref=ref,
+            metadata=dict(data.get("metadata", {})),
+        )
+
+
 # Export all public types
 __all__ = [
     # Enums
@@ -7897,6 +8042,10 @@ __all__ = [
     "CellAlignmentMapping",
     "GenePeakAccessLink",
     "CellAlignmentContract",
+    "NonCanonicalStructureClass",
+    "TherapeuticRole",
+    "DetectionEvidenceTier",
+    "NonCanonicalNAContract",
     # Validation types
     "ValidationError",
     "ValidationResult",
