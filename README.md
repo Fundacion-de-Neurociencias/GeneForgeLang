@@ -58,12 +58,15 @@ GeneForgeLang is an **open-source project** dedicated to the entire scientific c
 ## 📜 Formal Specifications
 To ensure consistency across the ecosystem, GFL maintains a set of formal specifications:
 *   **[Architectural Directive](docs/architecture/ARCHITECTURAL_DIRECTIVE.md)**: The foundational decoupling mandate.
-*   **[RFC Process](docs/rfc/README.md)**: Formal procedure for language evolution.
+*   **[RFC Process](docs/rfc/README.md)**: Formal procedure for language evolution (including [RFC 003: Multiscale Context, Unrolled Feedback, and Purpose-Bound Evidence](docs/rfc/003-multiscale-context-feedback-and-purpose-bound-evidence.md)).
 *   [Causal Semantics](docs/spec/causal_semantics.md): Rules for biological transformations.
 *   [Biological State Space](docs/spec/state_space.md): Structural definition of the biological world.
 *   [Instruction Set](docs/spec/instruction_set.md): Primitive biological operations.
 *   [Execution Contract](docs/spec/execution_contract.md): Boundary between language and runtimes.
 *   [Versioning Policy](docs/spec/versioning_policy.md): How the language evolves.
+
+### Mechanized Verification (Lean 4 — `formal/`)
+The [`formal/`](formal/README.md) package provides Mathlib-free Lean 4 (`v4.36.0`) proofs of GFL's core semantic invariants—verifying the Epistemic Product Lattice laws and valid-state subspace closure (`EpistemicLattice.lean`), the `EvidenceContract` transition DFA (`EvidenceDFA.lean`), and RFC 003's `ScaleLevel` total order and cross-scale bridge properties (`MultiscaleRFC003.lean`). Run `cd formal && lake build` to verify locally.
 
 ## Key Features
 

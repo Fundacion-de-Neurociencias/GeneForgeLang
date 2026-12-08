@@ -205,6 +205,18 @@ clawbio = "gfl_plugin_clawbio.plugin:ClawBioPlugin"
 
 ---
 
+## 5.1. Mechanized Semantic Verification (Lean 4 — `formal/`)
+
+To complement Python conformance tests (`src/geneforgelang/semantic/state_space.py`, `algebra_audit.py`), GFL maintains a standalone, Mathlib-free Lean 4 verification package in [`formal/`](../formal/README.md) (pinned to `leanprover/lean4:v4.36.0`):
+
+- **`GFLFormal.EpistemicLattice`**: Proves bounded lattice laws (`meet_comm`, `join_comm`, `meet_assoc`, `join_assoc`, `meet_idem`, `join_idem`, `meet_absorb_join`, `join_absorb_meet`, `ideal_top`, `null_bottom`) and proves that the pruned valid-state subspace is closed under both `meet` and `join` (`meet_preserves_valid`, `join_preserves_valid`).
+- **`GFLFormal.EvidenceDFA`**: Proves `ContractStateTransitionMatrix` safety invariants (`no_self_loops`, `superseded_never_supported`, `no_resurrection_without_new_lineage`).
+- **`GFLFormal.MultiscaleRFC003`**: Proves `ScaleLevel` total ordering (`le_refl`, `le_trans`, `le_antisymm`, `le_total`) and RFC 003 cross-scale bridge properties (`bridge_never_contradicted`, `bridge_unsatisfied_is_unsupported`, `bridge_monotone_add`).
+
+Build and verify with `cd formal && lake build`.
+
+---
+
 ## 6. Language & Development Standards (Protocol /neuroia)
 
 1. **Mandatory English Standard**: English is strictly required for all source code, docstrings, inline comments, commit messages, and official documentation.
