@@ -35,6 +35,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - These releases require Python 3.10 or newer, so the pins carry the marker `python_version >= '3.10'`. The core library still installs on Python 3.9; the `web`, `ml` and `dev` extras add these packages only on 3.10+
 
 ### Added
+- **Lean 4 Mechanized Semantic Verification (`formal/`)**:
+  - Added Mathlib-free Lean 4 (`v4.36.0`) formal verification package (`formal/lakefile.toml`, `formal/lean-toolchain`, `formal/README.md`).
+  - Proved Epistemic Product Lattice laws and valid-state subspace closure under `meet` and `join` (`GFLFormal.EpistemicLattice`).
+  - Proved `ContractStateTransitionMatrix` safety invariants (`GFLFormal.EvidenceDFA`) and RFC 003 `ScaleLevel` total order and cross-scale bridge monotonicity/non-contradiction (`GFLFormal.MultiscaleRFC003`).
 - **RFC 003 — Multiscale Context, Unrolled Feedback, and Purpose-Bound Evidence (`docs/rfc/003-multiscale-context-feedback-and-purpose-bound-evidence.md`)**:
   - Drafted formal RFC extending `state_space.md`, `causal_semantics.md`, and `execution_contract.md` with canonical `ScaleLevel` ordering, normative `ContextState` (including `population_scope`), step-indexed feedback unrolling (`at`), n-ary `JOINTLY_CAUSES`, and declarative `purpose` / `evidence_requirements` / `bridge_path` on `hypothesis` blocks with ADR-0002 minimality audit and verifiable invariants.
 - **Microsatellite Somatic Instability & Catastrophe Cliff Gating (Neurodiagnoses Ecosystem)**:

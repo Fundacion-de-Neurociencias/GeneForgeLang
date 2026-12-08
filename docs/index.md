@@ -66,6 +66,8 @@ Extend GFL with plugins:
 ### Overview & Architecture
 
 - [Architecture Specification](architecture.md) — Comprehensive compiler, runtime, and governance architecture
+- [Mechanized Verification (Lean 4)](../formal/README.md) — Lean 4 (`v4.36.0`) proofs of lattice closure, evidence DFA safety, and RFC 003 invariants
+- [RFC 003: Multiscale Context, Unrolled Feedback, and Purpose-Bound Evidence](rfc/003-multiscale-context-feedback-and-purpose-bound-evidence.md) — Draft specification for dark-genome multiscale reasoning
 - [Plugin Ecosystem Overview](geneforgelang/plugins/plugins_overview.md) — Plugin system architecture
 - [Plugin Ecosystem Documentation](geneforgelang/plugins/PLUGIN_ECOSYSTEM.md) — Complete plugin guide
 
