@@ -205,3 +205,6 @@ graphify-out/
 *.joblib
 !.env.example
 !**/.env.example
+
+# Lean 4 build artifacts
+formal/.lake/
