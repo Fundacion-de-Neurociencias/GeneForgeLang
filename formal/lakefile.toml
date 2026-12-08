@@ -1,0 +1,6 @@
+name = "gfl_formal"
+version = "0.1.0"
+defaultTargets = ["GFLFormal"]
+
+[[lean_lib]]
+name = "GFLFormal"
