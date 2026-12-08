@@ -35,6 +35,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - These releases require Python 3.10 or newer, so the pins carry the marker `python_version >= '3.10'`. The core library still installs on Python 3.9; the `web`, `ml` and `dev` extras add these packages only on 3.10+
 
 ### Added
+- **RFC 003 — Multiscale Context, Unrolled Feedback, and Purpose-Bound Evidence (`docs/rfc/003-multiscale-context-feedback-and-purpose-bound-evidence.md`)**:
+  - Drafted formal RFC extending `state_space.md`, `causal_semantics.md`, and `execution_contract.md` with canonical `ScaleLevel` ordering, normative `ContextState` (including `population_scope`), step-indexed feedback unrolling (`at`), n-ary `JOINTLY_CAUSES`, and declarative `purpose` / `evidence_requirements` / `bridge_path` on `hypothesis` blocks with ADR-0002 minimality audit and verifiable invariants.
 - **Microsatellite Somatic Instability & Catastrophe Cliff Gating (Neurodiagnoses Ecosystem)**:
   - Formalized `SomaticInstabilityContract` and `SomaticDriftSimulationContract` capturing tissue-specific stochastic expansion of tandem repeats (e.g. HTT CAG repeats in striatal projection neurons) across decadal horizons.
   - Implemented analytical projection of repeat tract distributions with DNA mismatch repair (MMR) modifier scaling (`msh3_genotype`, `mlh1_expression`) and catastrophic toxicity cliff probability calculation ($P(\text{Repeat} \ge \text{cliff}))$.
