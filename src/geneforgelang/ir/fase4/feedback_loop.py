@@ -5,18 +5,79 @@ Provides:
 - Success/failure tracking per query type
 - Quality scoring for retrieved evidence
 - Adaptive retrieval strategies based on feedback
+
+Similarity computations are performed with SciPy/NumPy.  If those
+engines are unavailable a :class:`DependencyMissingError` is raised
+instead of silently degrading to an ungrounded approximation.
 """
 
 from __future__ import annotations
 
+import asyncio
+import inspect
 import json
 import logging
+import re
+import time
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# Optional engine handling (fail closed, never fake)
+# ---------------------------------------------------------------------------
+
+
+class DependencyMissingError(RuntimeError):
+    """Raised when a required optional scientific engine is unavailable."""
+
+
+_SCIPY_ENGINES: Optional[tuple[Any, Any]] = None
+
+
+def _require_scipy() -> tuple[Any, Any]:
+    """Return ``(numpy, scipy.spatial.distance.cosine)`` or raise."""
+    global _SCIPY_ENGINES
+    if _SCIPY_ENGINES is not None:
+        return _SCIPY_ENGINES
+    try:
+        import numpy as np
+        from scipy.spatial.distance import cosine
+    except ImportError as exc:  # pragma: no cover - environment dependent
+        raise DependencyMissingError(
+            "SciPy/NumPy are required for grounded feedback similarity "
+            "analysis. Install them with `pip install scipy numpy`."
+        ) from exc
+    _SCIPY_ENGINES = (np, cosine)
+    return _SCIPY_ENGINES
+
+
+# ---------------------------------------------------------------------------
+# Tunable thresholds (explicit, documented, not magic inline numbers)
+# ---------------------------------------------------------------------------
+
+_SIMILARITY_THRESHOLD = 0.7
+_FAILURE_RATE_THRESHOLD = 0.3
+_SLOW_RETRIEVAL_MS = 5000.0
+_LOW_CONFIDENCE = 0.5
+_HIGH_CONFIDENCE = 0.7
+_RECENT_WINDOW = 5
+_MAX_EXPANSION_TERMS = 3
+
+_TOKEN_RE = re.compile(r"[a-z0-9]+")
+
+
+def _tokenize(text: str) -> list[str]:
+    return _TOKEN_RE.findall(text.lower())
+
+
+# ---------------------------------------------------------------------------
+# Feedback record
+# ---------------------------------------------------------------------------
 
 
 @dataclass
@@ -56,6 +117,11 @@ class RetrievalFeedback:
         return self.confidence_score
 
 
+# ---------------------------------------------------------------------------
+# Feedback store
+# ---------------------------------------------------------------------------
+
+
 class FeedbackStore:
     """Store and analyze retrieval feedback for learning.
 
@@ -67,6 +133,8 @@ class FeedbackStore:
         self.storage_path = Path(storage_path)
         self._feedback_cache: list[RetrievalFeedback] = []
         self._load_existing()
+
+    # -- persistence --------------------------------------------------------
 
     def _load_existing(self) -> None:
         """Load existing feedback from disk."""
@@ -102,12 +170,18 @@ class FeedbackStore:
             logger.error(f"Failed to record feedback: {e}")
             return False
 
-    def get_stats(self, query_type: str | None = None) -> dict[str, Any]:
-        """Get statistics for feedback records."""
-        records = self._feedback_cache
-        if query_type:
-            records = [r for r in records if r.query_type == query_type]
+    # -- accessors ----------------------------------------------------------
 
+    def records(self, query_type: str | None = None) -> list[RetrievalFeedback]:
+        """Return cached records, optionally filtered by query type."""
+        if query_type is None:
+            return list(self._feedback_cache)
+        return [r for r in self._feedback_cache if r.query_type == query_type]
+
+    # -- statistics ---------------------------------------------------------
+
+    @staticmethod
+    def _stats_for(records: list[RetrievalFeedback]) -> dict[str, Any]:
         if not records:
             return {"count": 0}
 
@@ -124,9 +198,14 @@ class FeedbackStore:
             "avg_retrieval_time_ms": avg_time,
         }
 
+    def get_stats(self, query_type: str | None = None) -> dict[str, Any]:
+        """Get statistics for feedback records."""
+        return self._stats_for(self.records(query_type))
+
     def get_entity_stats(self, entity_id: str) -> dict[str, Any]:
         """Get feedback statistics for a specific entity."""
-        records = [r for r in self._feedback_cache if r.target_entity == entity_id.upper()]
+        target = entity_id.upper()
+        records = [r for r in self._feedback_cache if r.target_entity == target]
 
         if not records:
             return {"entity": entity_id, "count": 0}
@@ -134,9 +213,11 @@ class FeedbackStore:
         return {
             "entity": entity_id,
             "count": len(records),
-            "stats": self.get_stats(),
-            "last_success": any(r.success for r in records[-5:]),
+            "stats": self._stats_for(records),
+            "last_success": any(r.success for r in records[-_RECENT_WINDOW:]),
         }
+
+    # -- learning -----------------------------------------------------------
 
     def suggest_improvements(self, query: str, query_type: str) -> list[str]:
         """Suggest improvements based on similar past queries."""
@@ -144,7 +225,9 @@ class FeedbackStore:
 
         # Find similar past queries
         similar = [
-            r for r in self._feedback_cache if r.query_type == query_type and self._similarity(r.query, query) > 0.7
+            r
+            for r in self._feedback_cache
+            if r.query_type == query_type and self._similarity(r.query, query) > _SIMILARITY_THRESHOLD
         ]
 
         if not similar:
@@ -152,37 +235,55 @@ class FeedbackStore:
 
         # Analyze failures
         failures = [r for r in similar if not r.success]
-        if len(failures) > len(similar) * 0.3:
+        if len(failures) > len(similar) * _FAILURE_RATE_THRESHOLD:
             suggestions.append("High failure rate detected - consider alternative query formulation")
 
         # Check timing
         avg_time = sum(r.retrieval_time_ms for r in similar) / len(similar)
-        if avg_time > 5000:  # > 5 seconds
+        if avg_time > _SLOW_RETRIEVAL_MS:
             suggestions.append("Slow retrieval times - consider caching or prefetching")
 
         # Check confidence
         avg_conf = sum(r.confidence_score for r in similar) / len(similar)
-        if avg_conf < 0.5:
+        if avg_conf < _LOW_CONFIDENCE:
             suggestions.append("Low confidence scores - verify data sources or query specificity")
 
         return suggestions
 
     def _similarity(self, a: str, b: str) -> float:
-        """Simple word overlap similarity."""
-        words_a = set(a.lower().split())
-        words_b = set(b.lower().split())
-        if not words_a or not words_b:
+        """Cosine similarity over term-frequency vectors (SciPy/NumPy)."""
+        tokens_a = _tokenize(a)
+        tokens_b = _tokenize(b)
+        if not tokens_a or not tokens_b:
             return 0.0
-        intersection = words_a & words_b
-        return len(intersection) / max(len(words_a), len(words_b))
+
+        np, cosine = _require_scipy()
+
+        vocab = sorted(set(tokens_a) | set(tokens_b))
+        index = {term: i for i, term in enumerate(vocab)}
+
+        va = np.zeros(len(vocab), dtype=float)
+        vb = np.zeros(len(vocab), dtype=float)
+        for term in tokens_a:
+            va[index[term]] += 1.0
+        for term in tokens_b:
+            vb[index[term]] += 1.0
+
+        if not va.any() or not vb.any():
+            return 0.0
+
+        similarity = 1.0 - float(cosine(va, vb))
+        return float(min(max(similarity, 0.0), 1.0))
 
     def get_best_practices(self) -> dict[str, list[str]]:
         """Extract best practices from successful retrievals."""
-        best_practices = {}
+        best_practices: dict[str, list[str]] = {}
 
-        for query_type in ["entity", "literature", "reasoning", "objective"]:
+        query_types = sorted({r.query_type for r in self._feedback_cache})
+
+        for query_type in query_types:
             records = [r for r in self._feedback_cache if r.query_type == query_type]
-            successful = [r for r in records if r.success and r.confidence_score > 0.7]
+            successful = [r for r in records if r.success and r.confidence_score > _HIGH_CONFIDENCE]
 
             if not successful:
                 continue
@@ -204,8 +305,22 @@ class FeedbackStore:
         return best_practices
 
 
+# ---------------------------------------------------------------------------
+# Adaptive retriever
+# ---------------------------------------------------------------------------
+
+
 class AdaptiveRetriever:
-    """Retriever that adapts based on feedback."""
+    """Retriever that adapts based on feedback.
+
+    The wrapped ``base_retriever`` must expose a callable retrieval entry
+    point (one of ``aretrieve``/``retrieve``/``search``/``query``/
+    ``fetch``/``aget``/``get``, or the object itself).  If no usable
+    interface is found a :class:`RuntimeError` is raised rather than
+    returning fabricated results.
+    """
+
+    _ENTRY_POINTS = ("aretrieve", "retrieve", "search", "query", "fetch", "aget", "get")
 
     def __init__(self, base_retriever: Any, feedback_store: FeedbackStore):
         self.base = base_retriever
@@ -214,27 +329,32 @@ class AdaptiveRetriever:
 
     async def retrieve_with_adaptation(self, query: str, query_type: str, **kwargs) -> tuple[Any, RetrievalFeedback]:
         """Retrieve with automatic strategy adaptation."""
-        import time
-
-        start = time.time()
+        start = time.perf_counter()
 
         # Check for suggested improvements
         suggestions = self.feedback.suggest_improvements(query, query_type)
 
         # Adapt strategy based on feedback
         if "alternative query formulation" in str(suggestions):
-            query = self._reformulate_query(query)
+            query = self._reformulate_query(query, query_type)
 
         # Execute retrieval
         result = await self._execute_retrieval(query, query_type, **kwargs)
 
-        elapsed = (time.time() - start) * 1000
+        elapsed = (time.perf_counter() - start) * 1000.0
+
+        relevance_scores = self._extract_relevance_scores(result)
+        confidence = (sum(relevance_scores) / len(relevance_scores)) if relevance_scores else 0.0
 
         # Create feedback record
         feedback = RetrievalFeedback(
             query=query,
             query_type=query_type,
+            target_entity=kwargs.get("target_entity"),
             success=result is not None,
+            confidence_score=confidence,
+            results_count=len(result) if isinstance(result, (list, tuple, set)) else (1 if result is not None else 0),
+            relevance_scores=relevance_scores,
             retrieval_time_ms=elapsed,
         )
 
@@ -243,15 +363,93 @@ class AdaptiveRetriever:
 
         return result, feedback
 
-    async def _execute_retrieval(self, query: str, query_type: str, **kwargs) -> Any:
-        """Execute the actual retrieval."""
-        # This would integrate with the actual retriever
-        # For now, placeholder
-        return None
+    # -- retrieval execution -------------------------------------------------
 
-    def _reformulate_query(self, query: str) -> str:
-        """Reformulate query based on learned patterns."""
-        # Simple reformulation: add common terms that worked
-        if "knockout" in query.lower():
-            return query + " viability"
-        return query
+    def _resolve_entry_point(self):
+        """Locate a real callable retrieval entry point on the base retriever."""
+        for name in self._ENTRY_POINTS:
+            attr = getattr(self.base, name, None)
+            if callable(attr):
+                return attr
+        if callable(self.base):
+            return self.base
+        raise RuntimeError(
+            f"base_retriever of type {type(self.base).__name__} exposes no callable "
+            f"retrieval interface (expected one of {self._ENTRY_POINTS} or __call__)."
+        )
+
+    @staticmethod
+    def _filter_kwargs(fn, kwargs: dict[str, Any]) -> dict[str, Any]:
+        """Pass only kwargs the underlying callable actually accepts."""
+        try:
+            signature = inspect.signature(fn)
+        except (TypeError, ValueError):
+            return kwargs
+        parameters = signature.parameters
+        if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters.values()):
+            return kwargs
+        return {k: v for k, v in kwargs.items() if k in parameters}
+
+    async def _execute_retrieval(self, query: str, query_type: str, **kwargs) -> Any:
+        """Execute the actual retrieval against the wrapped retriever."""
+        entry_point = self._resolve_entry_point()
+        call_kwargs = self._filter_kwargs(entry_point, {"query": query, "query_type": query_type, **kwargs})
+
+        result = entry_point(**call_kwargs)
+        if inspect.isawaitable(result):
+            result = await result
+        return result
+
+    # -- grounded query reformulation --------------------------------------
+
+    @staticmethod
+    def _extract_relevance_scores(result: Any) -> list[float]:
+        """Extract per-result relevance scores when the retriever provides them."""
+        if not isinstance(result, (list, tuple, set)):
+            return []
+
+        scores: list[float] = []
+        for item in result:
+            score: Any = None
+            if isinstance(item, dict):
+                for key in ("score", "relevance", "confidence", "similarity"):
+                    if key in item:
+                        score = item[key]
+                        break
+            else:
+                for key in ("score", "relevance", "confidence", "similarity"):
+                    if hasattr(item, key):
+                        score = getattr(item, key)
+                        break
+            if isinstance(score, (int, float)) and not isinstance(score, bool):
+                scores.append(float(score))
+        return scores
+
+    def _reformulate_query(self, query: str, query_type: str) -> str:
+        """Reformulate query using terms empirically associated with success.
+
+        Expansions are learned from high-quality successful retrievals of
+        the same query type: terms that appear frequently in those queries
+        but are missing from the current one are appended.  If no grounded
+        evidence exists, the query is returned unchanged.
+        """
+        successful = [
+            r
+            for r in self.feedback.records(query_type)
+            if r.success and r.confidence_score > _HIGH_CONFIDENCE
+        ]
+        if not successful:
+            return query
+
+        current_tokens = set(_tokenize(query))
+        term_counts: Counter[str] = Counter()
+        for record in successful:
+            for term in set(_tokenize(record.query)):
+                if term not in current_tokens:
+                    term_counts[term] += 1
+
+        if not term_counts:
+            return query
+
+        expansions = [term for term, _ in term_counts.most_common(_MAX_EXPANSION_TERMS)]
+        return " ".join([query, *expansions])
