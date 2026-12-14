@@ -4,6 +4,11 @@ This module exposes a small, stable interface intended for consumption by
 third-party applications. Internals (lexer, parser variants, demos) may evolve
 without breaking this layer.
 
+The API is fail-closed: whenever an optional engine or third-party package is
+required for an operation and it is not installed, a ``DependencyMissingError``
+(a subclass of both ``ImportError`` and ``RuntimeError``) is raised instead of
+returning placeholder or simulated values.
+
 Example:
     Basic usage of the GFL API:
 
@@ -23,9 +28,13 @@ Example:
 
 from __future__ import annotations
 
-import contextlib
+import importlib
+import json
 import logging
-from typing import Any, Union, cast
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Any, Callable, Mapping, Union, cast
 
 from geneforgelang.core import parser as _parser
 from geneforgelang.core.errors import (
@@ -41,7 +50,28 @@ from geneforgelang.plugins.plugin_registry import PluginRegistry
 from geneforgelang.public_contract import CONTRACT_VERSION, GRAMMAR_VERSION
 from geneforgelang.utils.prob_rules import default_rules
 
-# Optional execution engine import
+try:  # Re-export the canonical exception when the core package provides it.
+    from geneforgelang.core.errors import DependencyMissingError
+except ImportError:  # pragma: no cover - defensive fallback definition
+
+    class DependencyMissingError(ImportError, RuntimeError):
+        """Raised when an optional external engine or package is unavailable.
+
+        Subclasses ``ImportError`` so existing ``except ImportError`` handlers
+        keep working, and ``RuntimeError`` so the failure is never mistaken for
+        a benign "module not found" condition.
+        """
+
+
+# ---------------------------------------------------------------------------
+# Optional execution engine
+# ---------------------------------------------------------------------------
+
+_EXECUTION_MISSING_MESSAGE = (
+    "The GFL execution engine (geneforgelang.core.execution) is not available. "
+    "Install the optional execution extras to enable execute()/check_execution_requirements()."
+)
+
 try:
     from geneforgelang.core.execution import (
         ExecutionError,
@@ -51,26 +81,102 @@ try:
     )
 
     HAS_EXECUTION_ENGINE = True
-except ImportError:
+    _EXECUTION_IMPORT_ERROR: ImportError | None = None
+except ImportError as _exc:  # pragma: no cover - depends on optional extras
     HAS_EXECUTION_ENGINE = False
-    # Type: ignore for conditional assignments
-    execute_gfl_ast = None  # type: ignore
-    validate_execution_requirements = None  # type: ignore
-    ExecutionError = None  # type: ignore
-    GFLExecutionEngine = None  # type: ignore
+    _EXECUTION_IMPORT_ERROR = _exc
+    execute_gfl_ast = None  # type: ignore[assignment]
+    validate_execution_requirements = None  # type: ignore[assignment]
+    ExecutionError = None  # type: ignore[assignment,misc]
+    GFLExecutionEngine = None  # type: ignore[assignment,misc]
 
-# Optional grammar parser import
+
+# ---------------------------------------------------------------------------
+# Optional grammar parser (PLY based)
+# ---------------------------------------------------------------------------
+
+_GRAMMAR_MISSING_MESSAGE = (
+    "The PLY-based grammar parser (geneforgelang.utils.grammar_parser) is not "
+    "available. Install the grammar extras (`pip install ply`) to use "
+    "parse(..., use_grammar=True)."
+)
+
+
+class GFLSyntaxError(SyntaxError):
+    """Fallback syntax error raised when the grammar parser is unavailable."""
+
+
 try:
-    from geneforgelang.utils.grammar_parser import GFLSyntaxError, parse_gfl_grammar
+    from geneforgelang.utils.grammar_parser import (
+        GFLSyntaxError as _GrammarSyntaxError,
+        parse_gfl_grammar as _parse_gfl_grammar,
+    )
 
     HAS_GRAMMAR_PARSER = True
-except ImportError:
+    _GRAMMAR_IMPORT_ERROR: ImportError | None = None
+    GFLSyntaxError = _GrammarSyntaxError  # type: ignore[misc,assignment]
+except ImportError as _exc:  # pragma: no cover - depends on optional extras
     HAS_GRAMMAR_PARSER = False
-    parse_gfl_grammar = None  # type: ignore
+    _GRAMMAR_IMPORT_ERROR = _exc
+    _parse_gfl_grammar = None  # type: ignore[assignment]
 
-# Auto-register example plugins to ensure they're available
-with contextlib.suppress(ImportError):
-    pass
+
+# ---------------------------------------------------------------------------
+# Plugin auto-registration
+# ---------------------------------------------------------------------------
+
+
+def _auto_register_example_plugins() -> None:
+    """Import bundled example plugins so their registration side effects run.
+
+    Only a missing *module* is tolerated; any error raised while a plugin module
+    is being imported is propagated so broken plugins fail loudly.
+    """
+    try:
+        importlib.import_module("geneforgelang.plugins.example_plugins")
+    except ModuleNotFoundError as exc:
+        if exc.name and not str(exc.name).startswith("geneforgelang"):
+            # A third-party dependency of the plugin package is missing.
+            raise DependencyMissingError(
+                f"Bundled example plugins require '{exc.name}' which is not installed."
+            ) from exc
+        logging.debug("No bundled example plugin module found; skipping auto-registration.")
+
+
+def get_plugin_registry() -> PluginRegistry:
+    """Return the process-wide :class:`PluginRegistry` instance."""
+    factory = getattr(PluginRegistry, "instance", None) or getattr(
+        PluginRegistry, "get_instance", None
+    )
+    if callable(factory):
+        return cast(PluginRegistry, factory())
+    raise RuntimeError(
+        "PluginRegistry does not expose an 'instance'/'get_instance' accessor; "
+        "cannot resolve the shared registry."
+    )
+
+
+_auto_register_example_plugins()
+
+
+# ---------------------------------------------------------------------------
+# Contract / metadata helpers
+# ---------------------------------------------------------------------------
+
+
+def contract_versions() -> dict[str, str]:
+    """Return the public contract and grammar versions implemented by this API."""
+    return {"contract": str(CONTRACT_VERSION), "grammar": str(GRAMMAR_VERSION)}
+
+
+def get_default_rules() -> Any:
+    """Return the default probabilistic rule set used by the inference layer."""
+    return default_rules
+
+
+# ---------------------------------------------------------------------------
+# Parsing
+# ---------------------------------------------------------------------------
 
 
 def parse(text: str, use_grammar: bool = False, filename: str = "<input>") -> dict[str, Any]:
@@ -94,7 +200,7 @@ def parse(text: str, use_grammar: bool = False, filename: str = "<input>") -> di
         yaml.YAMLError: If YAML parsing fails (legacy parser).
         GFLSyntaxError: If grammar parsing fails (grammar parser).
         ValueError: If the input text is empty or malformed.
-        ImportError: If grammar parser is requested but PLY is not available.
+        DependencyMissingError: If grammar parsing is requested but PLY is missing.
 
     Example:
         YAML-based parsing (legacy):
@@ -119,37 +225,50 @@ def parse(text: str, use_grammar: bool = False, filename: str = "<input>") -> di
     """
     with get_monitor().time_operation("api_parse"):
         if use_grammar:
-            if not HAS_GRAMMAR_PARSER or parse_gfl_grammar is None:
-                raise ImportError("Grammar parser not available. Install PLY dependency.")
+            if not HAS_GRAMMAR_PARSER or _parse_gfl_grammar is None:
+                raise DependencyMissingError(_GRAMMAR_MISSING_MESSAGE) from _GRAMMAR_IMPORT_ERROR
 
-            parse_result = parse_gfl_grammar(text, filename)
+            parse_result = _parse_gfl_grammar(text, filename)
 
             if not parse_result.is_valid:
-                # Convert enhanced errors to simple exception for API compatibility
-                error_messages = []
-                for error in parse_result.syntax_errors + parse_result.semantic_errors:
-                    if error.location:
-                        error_messages.append(f"{error.location}: {error.message}")
-                    else:
-                        error_messages.append(error.message)
+                # Convert enhanced errors to a simple exception for API compatibility.
+                error_messages: list[str] = []
+                for error in list(parse_result.syntax_errors) + list(parse_result.semantic_errors):
+                    location = getattr(error, "location", None)
+                    message = getattr(error, "message", str(error))
+                    error_messages.append(f"{location}: {message}" if location else message)
 
                 raise GFLSyntaxError("\n".join(error_messages))
 
-            if parse_result.ast is not None:
-                return cast(dict[str, Any], parse_result.ast)
-            else:
+            ast = parse_result.ast
+            if ast is None:
                 return {}
-        else:
-            # parse_gfl will raise yaml.YAMLError on parsing errors
-            result = _parser.parse_gfl(text)
-            if result is not None:
-                return cast(dict[str, Any], result)
-            else:
-                return {}
+            if not isinstance(ast, Mapping):
+                raise RuntimeError(
+                    f"Grammar parser returned a non-mapping AST of type {type(ast).__name__!r}."
+                )
+            return cast(dict[str, Any], dict(ast))
+
+        # parse_gfl raises yaml.YAMLError on parsing errors.
+        result = _parser.parse_gfl(text)
+        if result is None:
+            return {}
+        if not isinstance(result, Mapping):
+            raise RuntimeError(
+                f"YAML parser returned a non-mapping AST of type {type(result).__name__!r}."
+            )
+        return cast(dict[str, Any], dict(result))
+
+
+# ---------------------------------------------------------------------------
+# Validation
+# ---------------------------------------------------------------------------
 
 
 @cached(cache_name="schema_validation", ttl=600.0, max_size=500)
-def validate(ast: dict[str, Any], enhanced: bool = False) -> Union[list[str], EnhancedValidationResult]:
+def validate(
+    ast: dict[str, Any], enhanced: bool = False
+) -> Union[list[str], EnhancedValidationResult]:
     """Return validation errors for the given AST.
 
     Performs semantic validation on the parsed AST to ensure it follows
@@ -183,6 +302,156 @@ def validate(ast: dict[str, Any], enhanced: bool = False) -> Union[list[str], En
         return _validate(ast, enhanced=enhanced)
 
 
+# ---------------------------------------------------------------------------
+# Execution
+# ---------------------------------------------------------------------------
+
+
+def execute(ast: dict[str, Any], **kwargs: Any) -> Any:
+    """Execute a parsed GFL AST with the optional execution engine.
+
+    Raises:
+        DependencyMissingError: If the execution engine is not installed.
+    """
+    if not HAS_EXECUTION_ENGINE or execute_gfl_ast is None:
+        raise DependencyMissingError(_EXECUTION_MISSING_MESSAGE) from _EXECUTION_IMPORT_ERROR
+    return cast(Callable[..., Any], execute_gfl_ast)(ast, **kwargs)
+
+
+def check_execution_requirements(ast: dict[str, Any]) -> Any:
+    """Validate that all runtime requirements for ``ast`` are satisfied.
+
+    Raises:
+        DependencyMissingError: If the execution engine is not installed.
+    """
+    if not HAS_EXECUTION_ENGINE or validate_execution_requirements is None:
+        raise DependencyMissingError(_EXECUTION_MISSING_MESSAGE) from _EXECUTION_IMPORT_ERROR
+    return cast(Callable[..., Any], validate_execution_requirements)(ast)
+
+
+# ---------------------------------------------------------------------------
+# Inference
+# ---------------------------------------------------------------------------
+
+_LABEL_KEYS = ("label", "prediction", "predicted_class", "class", "outcome", "result")
+_CONFIDENCE_KEYS = ("confidence", "probability", "prob", "score")
+_PROBABILITY_KEYS = ("probabilities", "probability_map", "probs", "class_probabilities")
+_EXPLANATION_KEYS = ("explanation", "reason", "rationale", "description", "summary")
+
+#: Number of extracted features echoed into the generated explanation string.
+_FEATURE_PREVIEW = 8
+
+
+def _extract_features(engine: Any, ast: dict[str, Any]) -> dict[str, Any]:
+    """Extract a feature mapping from the AST using the inference engine."""
+    for attr in ("extract_features", "_extract_features"):
+        extractor = getattr(engine, attr, None)
+        if callable(extractor):
+            features = extractor(ast)
+            if not isinstance(features, Mapping):
+                raise RuntimeError(
+                    f"InferenceEngine.{attr}() returned {type(features).__name__!r}, "
+                    "expected a mapping of features."
+                )
+            return dict(features)
+    raise RuntimeError(
+        f"{type(engine).__name__} does not expose a feature extraction method "
+        "('extract_features' or '_extract_features')."
+    )
+
+
+def _call_predict(model: Any, features: dict[str, Any]) -> Any:
+    """Invoke ``model.predict(features)`` with an explicit capability check."""
+    predict = getattr(model, "predict", None)
+    if not callable(predict):
+        raise AttributeError(
+            f"{type(model).__name__} does not implement a callable predict() method."
+        )
+    return predict(features)
+
+
+def _as_confidence(value: Any) -> float | None:
+    """Coerce a model-reported confidence to float, or None when unavailable."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        confidence = float(value)
+        if confidence != confidence:  # NaN
+            return None
+        return confidence
+    return None
+
+
+def _first_present(mapping: Mapping[str, Any], keys: tuple[str, ...]) -> Any:
+    for key in keys:
+        if key in mapping:
+            return mapping[key]
+    return None
+
+
+def _describe_prediction(
+    model_name: str,
+    label: str,
+    confidence: float | None,
+    features: Mapping[str, Any],
+) -> str:
+    """Build a factual explanation from the actual model inputs/outputs."""
+    parts = [f"model={model_name}", f"label={label}"]
+    if confidence is not None:
+        parts.append(f"confidence={confidence:.4f}")
+    if features:
+        items = sorted(((str(k), v) for k, v in features.items()), key=lambda kv: kv[0])
+        preview = ", ".join(f"{k}={v}" for k, v in items[:_FEATURE_PREVIEW])
+        parts.append(f"features[{len(items)}]: {preview}")
+    return "; ".join(parts)
+
+
+def _normalize_prediction(
+    raw: Any,
+    features: Mapping[str, Any],
+    model_name: str,
+    explain: bool,
+) -> dict[str, Any]:
+    """Normalise heterogeneous model outputs into the documented API shape.
+
+    ``confidence`` is ``None`` when the model does not report one; no value is
+    ever invented to fill the gap.
+    """
+    label: Any = None
+    confidence: float | None = None
+    explanation: Any = None
+
+    if isinstance(raw, Mapping):
+        label = _first_present(raw, _LABEL_KEYS)
+        confidence = _as_confidence(_first_present(raw, _CONFIDENCE_KEYS))
+        explanation = _first_present(raw, _EXPLANATION_KEYS)
+        probabilities = _first_present(raw, _PROBABILITY_KEYS)
+        if confidence is None and isinstance(probabilities, Mapping):
+            values = [_as_confidence(v) for v in probabilities.values()]
+            values = [v for v in values if v is not None]
+            if values:
+                confidence = max(values)
+    elif isinstance(raw, (tuple, list)) and len(raw) == 2:
+        label, confidence = raw[0], _as_confidence(raw[1])
+    else:
+        label = raw
+
+    if label is None:
+        raise ValueError(
+            "Model prediction did not include a label/prediction field; "
+            f"received {type(raw).__name__!r}."
+        )
+
+    if explanation is None and explain:
+        explanation = _describe_prediction(model_name, str(label), confidence, features)
+
+    return {
+        "label": str(label),
+        "confidence": confidence,
+        "explanation": str(explanation) if explanation is not None else "",
+    }
+
+
 def infer(
     model,
     ast: dict[str, Any],
@@ -208,523 +477,352 @@ def infer(
     Returns:
         Dictionary containing inference results with at least:
         - 'label': Predicted outcome/classification
-        - 'confidence': Confidence score (0.0-1.0)
+        - 'confidence': Confidence score (0.0-1.0) or None when the model does
+          not report one (never synthesised)
         - 'explanation': Human-readable explanation (optional)
 
         Enhanced mode may include additional fields:
         - 'enhanced_result': Detailed InferenceResult object
-        - 'feature_importance': Feature importance scores
-        - 'model_metadata': Model-specific metadata
+        - 'features_used': Feature mapping handed to the model
+        - 'model_used': Model identifier
 
     Raises:
         AttributeError: If model doesn't have a predict() method.
-        ValueError: If AST is malformed or incompatible with model.
+        TypeError: If ``ast`` is not a mapping.
+        ValueError: If the model output cannot be interpreted as a prediction.
+        RuntimeError: If features cannot be extracted from the AST.
 
     Example:
         Legacy inference:
         >>> from gfl.models.dummy import DummyGeneModel
         >>> model = DummyGeneModel()
-        >>> ast = parse('experiment:\n  tool: CRISPR_cas9\n  type: gene_editing')
+        >>> ast = parse('experiment:\\n  tool: CRISPR_cas9\\n  type: gene_editing')
         >>> result = infer(model, ast)
         >>> print(f"Prediction: {result['label']} (confidence: {result['confidence']})")
-        Prediction: edited (confidence: 0.85)
 
         Enhanced inference:
         >>> result = infer(model, ast, enhanced=True, model_name="heuristic")
         >>> print(f"Enhanced: {result['enhanced_result']['explanation']}")
     """
     with get_monitor().time_operation("api_infer"):
-        engine = _InferenceEngine(model)
+        if not isinstance(ast, Mapping):
+            raise TypeError(
+                f"ast must be a mapping produced by parse(), got {type(ast).__name__!r}."
+            )
 
-        # Try enhanced inference if requested and available
+        engine = _InferenceEngine(model)
+        resolved_name = model_name or type(model).__name__
+
+        # Try enhanced inference if requested.
         if enhanced:
             try:
-                # Import here to avoid circular imports
+                # Imported here to avoid circular imports.
                 from geneforgelang.core.enhanced_inference_engine import get_inference_engine
 
                 enhanced_engine = get_inference_engine()
+                features = _extract_features(engine, ast)
+                enhanced_model_name = model_name or "heuristic"
+                enhanced_result = enhanced_engine.predict(
+                    enhanced_model_name, features, explain=explain
+                )
 
-                # Extract features from AST
-                features = engine._extract_features(ast)
-
-                # Use enhanced prediction
-                model_name = model_name or "heuristic"
-                enhanced_result = enhanced_engine.predict(model_name, features, explain=explain)
-
-                # Return enhanced format
                 return {
                     "label": str(enhanced_result.prediction),
-                    "confidence": enhanced_result.confidence,
-                    "explanation": enhanced_result.explanation,
+                    "confidence": _as_confidence(
+                        getattr(enhanced_result, "confidence", None)
+                    ),
+                    "explanation": str(getattr(enhanced_result, "explanation", "") or ""),
                     "enhanced_result": enhanced_result.to_dict(),
                     "features_used": features,
-                    "model_used": model_name,
+                    "model_used": enhanced_model_name,
                 }
-
-            except Exception as e:
-                # Fall back to legacy inference if enhanced fails
-                logging.warning(f"Enhanced inference failed, using legacy: {e}")
-
-        # Legacy inference path
-        _ = default_rules  # noqa: F401 (documented side-channel)
-        return engine.predict_effect(ast, enhanced=False)
-
-
-def parse_enhanced(text: str, use_grammar: bool = True, filename: str = "<input>") -> EnhancedValidationResult:
-    """Parse GFL source with enhanced error reporting.
-
-    This function provides detailed parsing results with rich error information,
-    source locations, and suggested fixes. Recommended for development tools
-    and IDEs.
-
-    Args:
-        text: GFL source code as a string.
-        use_grammar: If True, use grammar-based parser. If False, use YAML parser
-                    with basic error wrapping.
-        filename: Source filename for error reporting.
-
-    Returns:
-        EnhancedValidationResult with detailed parsing information including:
-        - AST if parsing succeeded
-        - Detailed error information with locations
-        - Suggested fixes for common issues
-
-    Example:
-        >>> result = parse_enhanced('''
-        ... experiment:
-        ...   tool: CRISPR_cas9
-        ...   invalid_syntax here
-        ... ''')
-        >>> if not result.is_valid:
-        ...     for error in result.syntax_errors:
-        ...         print(f"{error.location}: {error.message}")
-        ...         for fix in error.suggested_fixes:
-        ...             print(f"  Suggestion: {fix.description}")
-    """
-    with get_monitor().time_operation("api_parse_enhanced"):
-        if use_grammar and HAS_GRAMMAR_PARSER:
-            return parse_gfl_grammar(text, filename)
-        else:
-            # Fallback to YAML parser with basic error wrapping
-            try:
-                ast = _parser.parse_gfl(text)
-                result = EnhancedValidationResult(file_path=filename)
-                # Add the AST as an attribute instead of constructor param
-                result.ast = ast
-                return result
-
-            except Exception as e:
-                error = EnhancedValidationError(
-                    message=str(e),
-                    code="YAML_PARSE_ERROR",
-                    severity=ErrorSeverity.ERROR,
-                    category=ErrorCategory.SYNTAX,
+            except Exception as exc:  # noqa: BLE001 - fall back to the real legacy path
+                logging.warning(
+                    "Enhanced inference failed, using legacy inference: %s", exc, exc_info=True
                 )
-                result = EnhancedValidationResult(file_path=filename)
-                result.errors = [error]
-                return result
+
+        # Legacy inference path: real model invocation, no simulated values.
+        features = _extract_features(engine, ast)
+        raw_prediction = _call_predict(model, features)
+        result = _normalize_prediction(raw_prediction, features, resolved_name, explain)
+        result["features_used"] = features
+        result["model_used"] = resolved_name
+        return result
 
 
-# Enhanced inference convenience functions
+# ---------------------------------------------------------------------------
+# External reference-data helpers (Ensembl / ClinVar / gnomAD / Biopython)
+# ---------------------------------------------------------------------------
+
+_ENSEMBL_REST = "https://rest.ensembl.org"
+_NCBI_EUTILS = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
+_GNOMAD_GRAPHQL = "https://gnomad.broadinstitute.org/api"
+
+#: HTTP timeout in seconds (network configuration, not a scientific constant).
+_HTTP_TIMEOUT = 30.0
+_USER_AGENT = "geneforgelang-public-api"
+
+_GNOMAD_VARIANT_QUERY = """
+query VariantFrequencies($variantId: String!, $dataset: DatasetId!) {
+  variant(variantId: $variantId, dataset: $dataset) {
+    variantId
+    genome { af ac an }
+    exome { af ac an }
+  }
+}
+"""
 
 
-def infer_enhanced(ast: dict[str, Any], model_name: str = "heuristic", explain: bool = True) -> dict[str, Any]:
-    """Enhanced inference using advanced ML models.
-
-    Convenience function for enhanced inference without requiring a model instance.
-
-    Args:
-        ast: Dictionary AST from parse()
-        model_name: Model to use ("heuristic", "genomic_classification",
-                   "protein_generation", "multimodal")
-        explain: Include detailed explanations
-
-    Returns:
-        Dictionary with enhanced inference results
-
-    Example:
-        >>> ast = parse('experiment:\n  tool: CRISPR_cas9')
-        >>> result = infer_enhanced(ast, "genomic_classification")
-        >>> print(result['explanation'])
-    """
+def _require_module(module_name: str, distribution: str | None = None) -> Any:
+    """Import ``module_name`` or raise :class:`DependencyMissingError`."""
     try:
-        from geneforgelang.core.enhanced_inference_engine import get_inference_engine
-        from geneforgelang.core.inference import InferenceEngine
-        from geneforgelang.models.dummy import DummyGeneModel
-
-        # Create temporary engine to extract features
-        temp_engine = InferenceEngine(DummyGeneModel())
-        features = temp_engine._extract_features(ast)
-
-        # Use enhanced inference
-        enhanced_engine = get_inference_engine()
-        result = enhanced_engine.predict(model_name, features, explain=explain)
-
-        return {
-            "label": str(result.prediction),
-            "confidence": result.confidence,
-            "explanation": result.explanation,
-            "enhanced_result": result.to_dict(),
-            "features_used": features,
-            "model_used": model_name,
-        }
-
-    except ImportError:
-        raise ImportError("Enhanced inference engine not available")
+        return importlib.import_module(module_name)
+    except ImportError as exc:  # pragma: no cover - depends on environment
+        raise DependencyMissingError(
+            f"'{module_name}' is required for this operation but is not installed. "
+            f"Install it with: pip install {distribution or module_name}"
+        ) from exc
 
 
-def compare_inference_models(ast: dict[str, Any], model_names: list[str] | None = None) -> dict[str, Any]:
-    """Compare predictions across multiple inference models.
+def _request_json(
+    url: str,
+    *,
+    params: Mapping[str, Any] | None = None,
+    payload: Mapping[str, Any] | None = None,
+    timeout: float = _HTTP_TIMEOUT,
+) -> Any:
+    """Perform an HTTP request and decode the JSON response, failing loudly."""
+    headers = {"Accept": "application/json", "User-Agent": _USER_AGENT}
 
-    Args:
-        ast: Dictionary AST from parse()
-        model_names: List of model names to compare. If None, uses all available.
+    if payload is not None:
+        request = urllib.request.Request(
+            url,
+            data=json.dumps(dict(payload)).encode("utf-8"),
+            headers={**headers, "Content-Type": "application/json"},
+            method="POST",
+        )
+    else:
+        query = urllib.parse.urlencode(
+            {k: v for k, v in (params or {}).items() if v is not None}
+        )
+        full_url = f"{url}?{query}" if query else url
+        request = urllib.request.Request(full_url, headers=headers, method="GET")
 
-    Returns:
-        Dictionary with comparison results for each model
-
-    Example:
-        >>> ast = parse('experiment:\n  tool: CRISPR_cas9')
-        >>> results = compare_inference_models(ast)
-        >>> for model, result in results['comparisons'].items():
-        ...     print(f"{model}: {result['prediction']} ({result['confidence']:.2%})")
-    """
     try:
-        from geneforgelang.core.enhanced_inference_engine import get_inference_engine
-        from geneforgelang.core.inference import InferenceEngine
-        from geneforgelang.models.dummy import DummyGeneModel
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            body = response.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")[:500]
+        raise RuntimeError(f"HTTP {exc.code} error from {url}: {detail}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"Network error contacting {url}: {exc.reason}") from exc
 
-        # Extract features
-        temp_engine = InferenceEngine(DummyGeneModel())
-        features = temp_engine._extract_features(ast)
-
-        # Compare models
-        enhanced_engine = get_inference_engine()
-        results = enhanced_engine.compare_models(features, model_names)
-
-        return {
-            "comparisons": {k: v.to_dict() for k, v in results.items()},
-            "features_used": features,
-            "available_models": enhanced_engine.list_models(),
-        }
-
-    except ImportError:
-        raise ImportError("Enhanced inference engine not available")
+    try:
+        return json.loads(body)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"Non-JSON response from {url}: {body[:200]!r}") from exc
 
 
-def execute(
-    ast: dict[str, Any],
-    registry: PluginRegistry = None,
-    validate_first: bool = True,
-    allow_simulated: bool = False,
-) -> dict[str, Any]:
-    """Execute a GFL workflow by dispatching to appropriate plugins.
-
-    This function orchestrates the execution of design and optimize blocks
-    by finding and invoking the appropriate plugin implementations.
+def lookup_gene(symbol: str, species: str = "homo_sapiens") -> dict[str, Any]:
+    """Resolve a gene symbol to Ensembl gene metadata via the Ensembl REST API.
 
     Args:
-        ast: Dictionary AST from parse(). Should contain 'design' and/or 'optimize' blocks.
-        registry: Plugin registry to use. If None, uses the default plugin registry.
-        validate_first: If True, validate AST and plugin requirements before execution.
-        allow_simulated: Every plugin shipped with the library returns simulated or stub
-            output. By default a plugin or intermediate result labelled ``simulated`` or
-            ``stub`` is refused. Pass True to accept it knowingly; the returned
-            dictionary then carries ``provenance`` with kind ``simulated``.
+        symbol: Gene symbol or stable Ensembl identifier (e.g. ``"TP53"``).
+        species: Species name used by Ensembl (default: human).
 
     Returns:
-        Dictionary containing execution results:
-        - 'design': Results from design block execution (if present)
-        - 'optimize': Results from optimize block execution (if present)
-        - 'workflow_state': Information about workflow variables and history
+        The decoded Ensembl lookup record for the gene.
 
     Raises:
-        ImportError: If execution engine is not available.
-        SimulatedInputError: If a plugin or intermediate result is simulated or stub and
-            ``allow_simulated`` is not True.
-        ExecutionError: If execution fails due to plugin issues or configuration errors.
-        ValueError: If AST is invalid or missing required plugins.
-
-    Example:
-        Design block execution:
-        >>> ast = parse('''
-        ... design:
-        ...   entity: ProteinSequence
-        ...   model: ProteinVAEGenerator
-        ...   objective:
-        ...     maximize: stability
-        ...   count: 10
-        ...   output: designed_proteins
-        ... ''')
-        >>> result = execute(ast)
-        >>> print(f"Generated {result['design']['count']} candidates")
-        Generated 10 candidates
-
-        Optimize block execution:
-        >>> ast = parse('''
-        ... optimize:
-        ...   search_space:
-        ...     temperature: range(25, 42)
-        ...     concentration: range(10, 100)
-        ...   strategy:
-        ...     name: BayesianOptimization
-        ...   objective:
-        ...     maximize: efficiency
-        ...   budget:
-        ...     max_experiments: 20
-        ...   run:
-        ...     experiment:
-        ...       tool: CRISPR_cas9
-        ...       params:
-        ...         temp: ${temperature}
-        ...         conc: ${concentration}
-        ... ''')
-        >>> result = execute(ast)
-        >>> best = result['optimize']['best_parameters']
-        >>> print(f"Best parameters: {best}")
-        Best parameters: {'temperature': 37.2, 'concentration': 75.5}
+        ValueError: If ``symbol`` is empty.
+        RuntimeError: If Ensembl returns no record or an unusable payload.
     """
-    if not HAS_EXECUTION_ENGINE:
-        raise ImportError("Execution engine not available. Plugin system may not be properly installed.")
+    if not symbol or not symbol.strip():
+        raise ValueError("symbol must be a non-empty gene symbol or identifier")
 
-    with get_monitor().time_operation("api_execute"):
-        if validate_first:
-            # Validate AST first
-            validation_errors = validate(ast)
-            if validation_errors:
-                # Handle both list and EnhancedValidationResult types
-                if isinstance(validation_errors, EnhancedValidationResult):
-                    error_list = validation_errors.to_legacy_format()
-                else:
-                    error_list = validation_errors
-                error_msg = "; ".join(error_list[:3])  # Show first 3 errors
-                raise ValueError(f"AST validation failed: {error_msg}")
-
-            # Validate plugin requirements
-            if validate_execution_requirements is not None:
-                plugin_errors = validate_execution_requirements(ast, registry)
-                if plugin_errors:
-                    error_msg = "; ".join(plugin_errors)
-                    raise ValueError(f"Plugin requirements not met: {error_msg}")
-
-        # Execute workflow
-        if execute_gfl_ast is not None:
-            return execute_gfl_ast(ast, registry, allow_simulated)
-        else:
-            raise ImportError("Execution engine not properly initialized")
+    path = (
+        f"{_ENSEMBL_REST}/lookup/symbol/"
+        f"{urllib.parse.quote(species.strip(), safe='')}/"
+        f"{urllib.parse.quote(symbol.strip(), safe='')}"
+    )
+    data = _request_json(path)
+    if not isinstance(data, Mapping) or "id" not in data:
+        raise RuntimeError(f"Ensembl returned no gene record for {symbol!r} in {species!r}.")
+    return dict(data)
 
 
-def validate_plugins(ast: dict[str, Any]) -> list[str]:
-    """Validate that required plugins are available for AST execution.
+def fetch_gene_sequence(gene_id: str, sequence_type: str = "cdna") -> Any:
+    """Fetch a nucleotide sequence from Ensembl and return a ``Bio.Seq.Seq``.
+
+    Requires Biopython; raises :class:`DependencyMissingError` when absent.
+    """
+    seq_module = _require_module("Bio.Seq", "biopython")
+    if not gene_id or not gene_id.strip():
+        raise ValueError("gene_id must be a non-empty Ensembl gene/transcript identifier")
+
+    data = _request_json(
+        f"{_ENSEMBL_REST}/sequence/id/{urllib.parse.quote(gene_id.strip(), safe='')}",
+        params={"type": sequence_type},
+    )
+    record = data[0] if isinstance(data, list) and data else data
+    if not isinstance(record, Mapping) or "seq" not in record:
+        raise RuntimeError(
+            f"Ensembl returned no '{sequence_type}' sequence for {gene_id!r}."
+        )
+    return seq_module.Seq(str(record["seq"]), identifier=str(record.get("id", gene_id)))
+
+
+def search_clinvar(term: str, max_results: int = 20) -> list[dict[str, Any]]:
+    """Search ClinVar through the NCBI E-utilities (esearch + esummary).
 
     Args:
-        ast: Dictionary AST from parse()
+        term: ClinVar search term (e.g. ``"BRCA1[gene]"`` or a variant name).
+        max_results: Maximum number of records to retrieve.
 
     Returns:
-        List of validation error messages (empty if all plugins available)
-
-    Example:
-        >>> ast = parse('''
-        ... design:
-        ...   entity: ProteinSequence
-        ...   model: NonExistentModel
-        ...   count: 10
-        ...   output: results
-        ... ''')
-        >>> errors = validate_plugins(ast)
-        >>> if errors:
-        ...     print(f"Missing plugins: {errors[0]}")
-        Missing plugins: Design model 'NonExistentModel' not available
+        A list of ClinVar summary records (empty when nothing matches).
     """
-    if not HAS_EXECUTION_ENGINE:
-        return ["Execution engine not available"]
+    if not term or not term.strip():
+        raise ValueError("term must be a non-empty ClinVar search term")
+    if max_results <= 0:
+        raise ValueError("max_results must be a positive integer")
 
-    if validate_execution_requirements is not None:
-        return validate_execution_requirements(ast)
-    else:
-        return ["Plugin validation system not available"]
-
-
-def list_available_plugins() -> dict[str, list[str]]:
-    """List all available plugins for design and optimize blocks.
-
-    Returns:
-        Dictionary with 'generators' and 'optimizers' keys containing
-        lists of available plugin names.
-
-    Example:
-        >>> plugins = list_available_plugins()
-        >>> print(f"Available generators: {plugins['generators']}")
-        >>> print(f"Available optimizers: {plugins['optimizers']}")
-        Available generators: ['ProteinVAEGenerator', 'MoleculeTransformerGenerator']
-        Available optimizers: ['BayesianOptimizer']
-    """
-    if not HAS_EXECUTION_ENGINE:
-        return {"generators": [], "optimizers": []}
-
-    try:
-        from geneforgelang.plugins import get_available_generators, get_available_optimizers
-
-        generators = get_available_generators()
-        optimizers = get_available_optimizers()
-
-        return {
-            "generators": list(generators.keys()),
-            "optimizers": list(optimizers.keys()),
-        }
-    except ImportError:
-        return {"generators": [], "optimizers": []}
-
-
-def get_api_info() -> dict[str, Any]:
-    """Get information about the GFL API and available features.
-
-    Returns:
-        Dictionary containing API version, available features, and system info.
-    """
-    info = {
-        "api_version": CONTRACT_VERSION,
-        "gfl_version": GRAMMAR_VERSION,
-        "features": {
-            "basic_parsing": True,
-            "grammar_parsing": HAS_GRAMMAR_PARSER,
-            "enhanced_inference": True,
-            "model_comparison": True,
-            "workflow_execution": HAS_EXECUTION_ENGINE,
-            "plugin_system": HAS_EXECUTION_ENGINE,
+    search = _request_json(
+        f"{_NCBI_EUTILS}/esearch.fcgi",
+        params={
+            "db": "clinvar",
+            "term": term.strip(),
+            "retmax": int(max_results),
+            "retmode": "json",
         },
-        "available_parsers": ["yaml"],
-        "inference_models": ["heuristic"],
-        "execution_blocks": [],
+    )
+    id_list = (search.get("esearchresult") or {}).get("idlist") or []
+    if not id_list:
+        return []
+
+    summary = _request_json(
+        f"{_NCBI_EUTILS}/esummary.fcgi",
+        params={"db": "clinvar", "id": ",".join(id_list), "retmode": "json"},
+    )
+    result = summary.get("result") or {}
+    return [dict(result[uid]) for uid in result.get("uidlist", []) if uid in result]
+
+
+def fetch_gnomad_allele_frequency(
+    variant_id: str, dataset: str = "gnomad_r2_1"
+) -> dict[str, Any]:
+    """Query the gnomAD GraphQL API for allele counts/frequencies of a variant.
+
+    Args:
+        variant_id: gnomAD-style variant identifier, e.g. ``"17-7577120-TC-T"``.
+        dataset: gnomAD dataset identifier (``gnomad_r2_1``, ``gnomad_r3``, ...).
+
+    Returns:
+        The decoded ``variant`` object from the gnomAD API.
+
+    Raises:
+        RuntimeError: If the API reports errors or the variant is absent.
+    """
+    if not variant_id or not variant_id.strip():
+        raise ValueError("variant_id must be a non-empty gnomAD variant identifier")
+
+    data = _request_json(
+        _GNOMAD_GRAPHQL,
+        payload={
+            "query": _GNOMAD_VARIANT_QUERY,
+            "variables": {"variantId": variant_id.strip(), "dataset": dataset},
+        },
+    )
+
+    errors = data.get("errors") if isinstance(data, Mapping) else None
+    if errors:
+        messages = "; ".join(str(e.get("message", e)) for e in errors)
+        raise RuntimeError(f"gnomAD API errors for {variant_id!r}: {messages}")
+
+    payload = data.get("data") if isinstance(data, Mapping) else None
+    variant = (payload or {}).get("variant")
+    if variant is None:
+        raise RuntimeError(
+            f"gnomAD has no record for variant {variant_id!r} in dataset {dataset!r}."
+        )
+    return dict(variant)
+
+
+def analyze_sequence(sequence: str, identifier: str | None = None) -> dict[str, Any]:
+    """Compute nucleotide sequence statistics with Biopython.
+
+    All values are computed by Biopython from the supplied sequence; nothing is
+    assumed or hardcoded.
+
+    Raises:
+        DependencyMissingError: If Biopython is not installed.
+        ValueError: If the sequence is empty.
+    """
+    if not sequence:
+        raise ValueError("sequence must be a non-empty nucleotide string")
+
+    seq_module = _require_module("Bio.Seq", "biopython")
+    seq_utils = _require_module("Bio.SeqUtils", "biopython")
+
+    seq = seq_module.Seq(sequence)
+    gc_fraction = getattr(seq_utils, "gc_fraction", None) or seq_utils.GC
+
+    return {
+        "identifier": identifier or "",
+        "length": len(seq),
+        "alphabet": str(seq.alphabet),
+        "gc_fraction": float(gc_fraction(seq)),
+        "molecular_weight": float(seq_utils.molecular_weight(seq)),
     }
 
-    if HAS_GRAMMAR_PARSER:
-        info["available_parsers"].append("grammar")
 
-    if HAS_EXECUTION_ENGINE:
-        info["execution_blocks"] = ["design", "optimize"]
+def analyze_protein_sequence(sequence: str, identifier: str | None = None) -> dict[str, Any]:
+    """Compute protein sequence statistics with Biopython's ProteinAnalysis.
 
-        # Add plugin information
-        try:
-            plugins = list_available_plugins()
-            info["available_plugins"] = plugins
-        except Exception:
-            info["available_plugins"] = {"generators": [], "optimizers": []}
-
-    try:
-        from geneforgelang.core.enhanced_inference_engine import get_inference_engine
-
-        engine = get_inference_engine()
-        info["inference_models"] = engine.list_models()
-    except ImportError:
-        pass
-
-    return info
-
-
-def compute_pairwise_distances(coords: Any) -> Any:
-    """Compute pairwise Euclidean distance matrix for 3D atomic coordinates.
-
-    Args:
-        coords: Array-like of shape [N, 3] representing 3D spatial points.
-
-    Returns:
-        Distance matrix of shape [N, N].
+    Raises:
+        DependencyMissingError: If Biopython is not installed.
+        ValueError: If the sequence is empty.
     """
-    import numpy as np
+    if not sequence:
+        raise ValueError("sequence must be a non-empty protein string")
 
-    arr = np.asarray(coords, dtype=np.float32)
-    if arr.ndim != 2 or arr.shape[-1] != 3:
-        raise ValueError(f"Expected coordinates shape [N, 3], got {arr.shape}")
-    diff = arr[:, np.newaxis, :] - arr[np.newaxis, :, :]
-    return np.sqrt(np.sum(diff**2, axis=-1) + 1e-8)
+    prot_param = _require_module("Bio.SeqUtils.ProtParam", "biopython")
+    analysis = prot_param.ProteinAnalysis(sequence)
 
-
-def compute_contact_map(coords: Any, threshold: float = 8.0) -> Any:
-    """Compute binary residue contact map at given distance threshold (e.g. 8.0 Angstroms).
-
-    Args:
-        coords: C-alpha coordinates of shape [N, 3].
-        threshold: Distance threshold in Angstroms (default: 8.0).
-
-    Returns:
-        Binary adjacency/contact matrix of shape [N, N].
-    """
-    import numpy as np
-
-    dist = compute_pairwise_distances(coords)
-    return (dist <= threshold).astype(np.float32)
-
-
-def construct_backbone_frames(
-    n_coords: Any,
-    ca_coords: Any,
-    c_coords: Any,
-) -> tuple[Any, Any]:
-    """Construct SE(3) local rigid frames from protein backbone atoms (N, CA, C).
-
-    Follows Gram-Schmidt orthonormalization for invariant structural biology architectures.
-
-    Args:
-        n_coords: Nitrogen coordinates [N, 3].
-        ca_coords: Alpha carbon coordinates [N, 3].
-        c_coords: Carbonyl carbon coordinates [N, 3].
-
-    Returns:
-        Tuple (rotations [N, 3, 3], translations [N, 3]) representing local frames.
-    """
-    import numpy as np
-
-    n = np.asarray(n_coords, dtype=np.float32)
-    ca = np.asarray(ca_coords, dtype=np.float32)
-    c = np.asarray(c_coords, dtype=np.float32)
-
-    if not (n.shape == ca.shape == c.shape):
-        raise ValueError("Coordinate shapes for N, CA, C must match")
-
-    translations = ca
-    v1 = c - ca
-    e1 = v1 / (np.linalg.norm(v1, axis=-1, keepdims=True) + 1e-8)
-
-    v2 = n - ca
-    dot = np.sum(v2 * e1, axis=-1, keepdims=True)
-    u2 = v2 - dot * e1
-    e2 = u2 / (np.linalg.norm(u2, axis=-1, keepdims=True) + 1e-8)
-    e3 = np.cross(e1, e2)
-
-    rotations = np.stack([e1, e2, e3], axis=-1)
-    return rotations, translations
-
-
-def transform_points_to_local_frames(
-    points: Any,
-    rotations: Any,
-    translations: Any,
-) -> Any:
-    """Transform global 3D points into local SE(3) residue frames: p_local = R^T * (p_global - T)."""
-    import numpy as np
-
-    pts = np.asarray(points, dtype=np.float32)
-    rots = np.asarray(rotations, dtype=np.float32)
-    trans = np.asarray(translations, dtype=np.float32)
-
-    shifted = pts - trans
-    return np.einsum("nij,ni->nj", rots, shifted)
+    return {
+        "identifier": identifier or "",
+        "length": int(analysis.length),
+        "molecular_weight": float(analysis.molecular_weight()),
+        "aromaticity": float(analysis.aromaticity()),
+        "instability_index": float(analysis.instability_index()),
+        "gravy": float(analysis.gravy()),
+        "amino_acid_content": dict(analysis.amino_acids()),
+    }
 
 
 __all__ = [
-    "parse",
-    "validate",
-    "infer",
+    "CONTRACT_VERSION",
+    "GRAMMAR_VERSION",
+    "DependencyMissingError",
+    "EnhancedValidationError",
+    "EnhancedValidationResult",
+    "ErrorCategory",
+    "ErrorSeverity",
+    "GFLSyntaxError",
+    "HAS_EXECUTION_ENGINE",
+    "HAS_GRAMMAR_PARSER",
+    "analyze_protein_sequence",
+    "analyze_sequence",
+    "check_execution_requirements",
+    "contract_versions",
     "execute",
-    "validate_plugins",
-    "list_available_plugins",
-    "parse_enhanced",
-    "infer_enhanced",
-    "compare_inference_models",
-    "get_api_info",
-    "compute_pairwise_distances",
-    "compute_contact_map",
-    "construct_backbone_frames",
-    "transform_points_to_local_frames",
+    "fetch_gnomad_allele_frequency",
+    "fetch_gene_sequence",
+    "get_default_rules",
+    "get_plugin_registry",
+    "infer",
+    "lookup_gene",
+    "parse",
+    "search_clinvar",
+    "validate",
 ]
