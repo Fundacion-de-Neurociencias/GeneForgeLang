@@ -1199,7 +1199,7 @@ class EnhancedSemanticValidator:
                     ErrorCodes.SEMANTIC_MISSING_REQUIRED_FIELD,
                 )
                 error.add_fix("Add 'length: <int>' to protein_design")
-            for forbidden in ("input_pdb", "motifs"):
+            for forbidden in ("input_pdb", "motifs", "target_region"):
                 if forbidden in protein_config:
                     error = self.result.add_error(
                         f"protein_design mode 'unconditional' does not use '{forbidden}'",
@@ -1224,6 +1224,14 @@ class EnhancedSemanticValidator:
                     ErrorCodes.SEMANTIC_MISSING_REQUIRED_FIELD,
                 )
                 error.add_fix("Add 'input_pdb: <path>' to protein_design")
+            # Without a length the contig map cannot be built: the binder is a
+            # brand-new chain and RFdiffusion has to be told how long it may be.
+            if "length" not in protein_config:
+                error = self.result.add_error(
+                    "protein_design mode 'binder' requires 'length'",
+                    ErrorCodes.SEMANTIC_MISSING_REQUIRED_FIELD,
+                )
+                error.add_fix("Add 'length: <int>' or 'length: [<min>, <max>]' to protein_design")
             if "constraints" not in protein_config or "hotspots" not in protein_config.get("constraints", {}):
                 error = self.result.add_error(
                     "protein_design mode 'binder' should specify constraints.hotspots",
@@ -1245,6 +1253,18 @@ class EnhancedSemanticValidator:
                 ErrorCodes.TYPE_INVALID_TYPE,
             ).add_fix("Use a contig-syntax string for motifs, e.g. '10-40/A163-181/10-40'")
 
+        if "target_region" in protein_config and not isinstance(
+            protein_config["target_region"], str
+        ):
+            self.result.add_error(
+                "target_region must be a string, got "
+                f"{type(protein_config['target_region']).__name__}",
+                ErrorCodes.TYPE_INVALID_TYPE,
+            ).add_fix("Use a chain-and-range string, e.g. 'A1-150'")
+
+        if "length" in protein_config:
+            self._validate_protein_design_length(protein_config["length"])
+
         # device is optional; it defaults to 'auto' in the plugin
         if "device" in protein_config:
             device = protein_config["device"]
@@ -1262,6 +1282,46 @@ class EnhancedSemanticValidator:
                 error.add_fix(f"Use one of: {', '.join(sorted(valid_devices))}")
                 error.add_context("valid_devices", sorted(valid_devices))
 
+
+    def _validate_protein_design_length(self, length: Any) -> None:
+        """Validate the 'length' of a designed chain.
+
+        Two forms are accepted, because RFdiffusion's contig syntax supports
+        both: a fixed size (``length: 80``) and a range the model may choose
+        within (``length: [70, 100]``). A range is the usual way to ask for a
+        binder, since the best length is rarely known in advance.
+        """
+
+        def _is_size(value: Any) -> bool:
+            # bool is a subclass of int in Python, and 'length: true' is a
+            # mistake rather than a size of 1.
+            return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+        if _is_size(length):
+            return
+
+        if isinstance(length, (list, tuple)):
+            if len(length) != 2 or not all(_is_size(v) for v in length):
+                error = self.result.add_error(
+                    "length as a range must be two positive integers, "
+                    f"got {length!r}",
+                    ErrorCodes.TYPE_INVALID_TYPE,
+                )
+                error.add_fix("Use 'length: [<min>, <max>]', e.g. [70, 100]")
+                return
+            if length[0] > length[1]:
+                error = self.result.add_error(
+                    f"length range is inverted: {length[0]} is greater than {length[1]}",
+                    ErrorCodes.SEMANTIC_INVALID_PARAMETER,
+                )
+                error.add_fix(f"Use 'length: [{length[1]}, {length[0]}]'")
+            return
+
+        error = self.result.add_error(
+            f"length must be a positive integer or a range, got {length!r}",
+            ErrorCodes.TYPE_INVALID_TYPE,
+        )
+        error.add_fix("Use 'length: 80' or 'length: [70, 100]'")
 
     def _validate_design_entity(self, entity: Any) -> None:
         """Validate the entity field in design block."""

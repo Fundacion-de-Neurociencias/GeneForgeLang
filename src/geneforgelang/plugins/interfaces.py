@@ -52,10 +52,28 @@ class OptimizationStrategy(Enum):
 
 @dataclass
 class DesignCandidate:
-    """Represents a generated biological entity candidate."""
+    """Represents a generated biological entity candidate.
 
-    sequence: str
-    """The primary sequence (amino acids, nucleotides, or SMILES string)"""
+    A candidate may be described by its sequence, by its three-dimensional
+    structure, or by both. Structure-only candidates are not an edge case:
+    some generators produce geometry and deliberately leave residue identity
+    undecided. RFdiffusion designs protein backbones and assigns no sequence
+    at all, which is then resolved by a separate inverse-folding step such as
+    ProteinMPNN. Forcing such a generator to invent a sequence would fabricate
+    information it does not have.
+    """
+
+    sequence: str = ""
+    """The primary sequence (amino acids, nucleotides, or SMILES string).
+
+    Empty when the generator produces structure only.
+    """
+
+    structure: str | None = None
+    """Path to a structure file (PDB) describing the candidate's geometry.
+
+    None when the generator produces sequence only.
+    """
 
     properties: dict[str, Any] = field(default_factory=dict)
     """Predicted or computed properties of the candidate"""
@@ -65,6 +83,21 @@ class DesignCandidate:
 
     metadata: dict[str, Any] = field(default_factory=dict)
     """Additional metadata about generation process"""
+
+    def __post_init__(self) -> None:
+        """Reject a candidate that describes nothing.
+
+        Giving ``sequence`` a default is what makes structure-only candidates
+        expressible, but it also makes a wholly empty candidate constructible
+        by accident. Every candidate must carry at least one description of
+        what was designed.
+        """
+
+        if not self.sequence and self.structure is None:
+            raise ValueError(
+                "A DesignCandidate must have either a sequence or a structure; "
+                "it was given neither."
+            )
 
 
 @dataclass

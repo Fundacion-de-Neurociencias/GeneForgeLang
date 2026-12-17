@@ -461,6 +461,7 @@ class TestDesignValidation:
                 "protein_design": {
                     "mode": "binder",
                     "input_pdb": "alpha_synuclein.pdb",
+                    "length": [70, 100],
                     "constraints": {"hotspots": ["A68", "A70"]},
                 },
             }
@@ -524,6 +525,73 @@ class TestDesignValidation:
         errors = validate(self._unconditional_ast({"device": 1}))
         assert len(errors) > 0
         assert any("device" in error.lower() for error in errors)
+
+    @staticmethod
+    def _binder_ast(protein_design_extra=None, drop=()):
+        protein_design = {
+            "mode": "binder",
+            "input_pdb": "/ruta/diana.pdb",
+            "length": [70, 100],
+            "constraints": {"hotspots": ["A59", "A83", "A91"]},
+        }
+        if protein_design_extra:
+            protein_design.update(protein_design_extra)
+        for key in drop:
+            protein_design.pop(key, None)
+        return {
+            "design": {
+                "design_type": "protein_design",
+                "entity": "ProteinSequence",
+                "model": "rfdiffusion",
+                "objective": {"maximize": "binding_affinity"},
+                "count": 10,
+                "output": "designed_candidates",
+                "protein_design": protein_design,
+            }
+        }
+
+    def test_binder_block_is_valid(self):
+        assert not validate(self._binder_ast())
+
+    def test_binder_requires_length(self):
+        """Without a length the contig map cannot be built."""
+        errors = validate(self._binder_ast(drop=["length"]))
+        assert any("length" in error.lower() for error in errors)
+
+    def test_binder_requires_input_pdb(self):
+        errors = validate(self._binder_ast(drop=["input_pdb"]))
+        assert any("input_pdb" in error.lower() for error in errors)
+
+    def test_binder_accepts_target_region(self):
+        assert not validate(self._binder_ast({"target_region": "A1-150"}))
+
+    def test_target_region_must_be_string(self):
+        errors = validate(self._binder_ast({"target_region": 150}))
+        assert any("target_region" in error.lower() for error in errors)
+
+    def test_target_region_is_pointless_without_a_target(self):
+        """Reported as a warning, so it does not show up in the error list."""
+        assert not validate(self._unconditional_ast({"target_region": "A1-150"}))
+
+        result = validate(self._unconditional_ast({"target_region": "A1-150"}), enhanced=True)
+        assert any("target_region" in item.message for item in result.errors)
+
+    @pytest.mark.parametrize("length", [80, 1, [70, 100], [80, 80]])
+    def test_length_accepts_a_size_or_a_range(self, length):
+        assert not validate(self._binder_ast({"length": length}))
+
+    def test_length_range_may_not_be_inverted(self):
+        errors = validate(self._binder_ast({"length": [100, 70]}))
+        assert any("invert" in error.lower() for error in errors)
+
+    @pytest.mark.parametrize(
+        "length",
+        [0, -5, "ochenta", 80.5, True, [70], [70, 100, 130], [], [70, "cien"], None],
+    )
+    def test_length_rejects_malformed_values(self, length):
+        """'length: true' is a mistake, not a size of one."""
+        errors = validate(self._binder_ast({"length": length}))
+        assert any("length" in error.lower() for error in errors)
 
     def test_protein_design_unconditional_valid(self):
         ast = {

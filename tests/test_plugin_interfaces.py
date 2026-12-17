@@ -57,6 +57,43 @@ class TestDesignCandidate:
         assert candidate.metadata["model_version"] == "v1.2"
         assert candidate.metadata["temperature"] == 0.8
 
+    def test_sequence_only_candidate_has_no_structure(self):
+        """The classic case: a generator that outputs sequences."""
+        candidate = DesignCandidate(sequence="MKLLVL")
+
+        assert candidate.sequence == "MKLLVL"
+        assert candidate.structure is None
+
+    def test_structure_only_candidate_is_valid(self):
+        """RFdiffusion designs backbones and assigns no sequence at all."""
+        candidate = DesignCandidate(
+            structure="/runs/design_0.pdb",
+            metadata={"source": "RFdiffusion"},
+        )
+
+        assert candidate.structure == "/runs/design_0.pdb"
+        assert candidate.sequence == ""
+
+    def test_candidate_may_have_both(self):
+        """After inverse folding, a candidate carries sequence and geometry."""
+        candidate = DesignCandidate(
+            sequence="MKLLVL",
+            structure="/runs/design_0.pdb",
+        )
+
+        assert candidate.sequence == "MKLLVL"
+        assert candidate.structure == "/runs/design_0.pdb"
+
+    def test_empty_candidate_is_rejected(self):
+        """A candidate describing nothing is a bug, not a valid result."""
+        with pytest.raises(ValueError, match="either a sequence or a structure"):
+            DesignCandidate()
+
+    def test_empty_candidate_with_metadata_is_still_rejected(self):
+        """Metadata alone does not describe what was designed."""
+        with pytest.raises(ValueError, match="either a sequence or a structure"):
+            DesignCandidate(properties={"stability": 0.9}, confidence=0.8)
+
 
 class TestExperimentResult:
     """Test ExperimentResult data structure."""

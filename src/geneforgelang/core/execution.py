@@ -28,10 +28,34 @@ class GFLExecutionEngine:
         extra_kwargs: dict[str, Any] = {}
         if design_type == "protein_design":
             extra_kwargs = dict(design_block.get("protein_design", {}))
-            extra_kwargs.pop("constraints", None)  # evita choque con el constraints genérico
 
+            # 'constraints' inside protein_design cannot be forwarded under that
+            # name: generate() already takes the design block's generic
+            # 'constraints' as a named argument, and passing both raises a
+            # TypeError for a duplicate keyword. Its contents are therefore
+            # promoted to keyword arguments of their own, so that a binder's
+            # 'hotspots' actually reaches the plugin instead of being dropped.
+            # A key already present at the top level of protein_design wins.
+            nested_constraints = extra_kwargs.pop("constraints", None)
+            if isinstance(nested_constraints, dict):
+                for key, value in nested_constraints.items():
+                    extra_kwargs.setdefault(key, value)
+
+        # Only the lookup may report an unknown model. Wrapping the call to
+        # generate() in the same handler used to turn every ValueError the
+        # plugin raised into "model not available", which hid the plugin's own
+        # diagnostics behind a message that was not merely unhelpful but
+        # false: a missing RFdiffusion path was reported as
+        # "Design model 'rfdiffusion' not available. Available: ['rfdiffusion']".
         try:
             generator = registry.get_generator(model_name)
+        except ValueError:
+            available = registry.list_generators()
+            raise ExecutionError(
+                f"Design model '{model_name}' not available. Available: {available}"
+            ) from None
+
+        try:
             result = generator.generate(
                 entity=design_block.get("entity", "ProteinSequence"),
                 objective=design_block.get("objective", {}),
@@ -39,19 +63,22 @@ class GFLExecutionEngine:
                 count=design_block.get("count", 10),
                 **extra_kwargs,
             )
-
-            # Store in workflow state if output specified
-            output_var = design_block.get("output")
-            if output_var:
-                self.workflow_state[output_var] = result
-
-            return result
-
-        except ValueError as e:
-            available = registry.list_generators()
+        except ExecutionError:
+            raise
+        except Exception as error:
+            # The plugin's message is the diagnosis: it is carried through
+            # verbatim, and the original exception stays chained for a
+            # traceback that points at the real failure.
             raise ExecutionError(
-                f"Design model '{model_name}' not available. Available: {available}"
-            )
+                f"Design model '{model_name}' failed: {error}"
+            ) from error
+
+        # Store in workflow state if output specified
+        output_var = design_block.get("output")
+        if output_var:
+            self.workflow_state[output_var] = result
+
+        return result
 
     def execute_optimize_block(
         self, optimize_block: dict[str, Any], registry: PluginRegistry
