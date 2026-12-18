@@ -370,6 +370,7 @@ class GFLAST:
     sample_metadata: Any | None = None
     cell_alignment: Any | None = None
     non_canonical_na: Any | None = None
+    non_canonical_translation: Any | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -510,6 +511,12 @@ class GFLAST:
         if self.non_canonical_na is not None:
             result["non_canonical_na"] = (
                 self.non_canonical_na.to_dict() if hasattr(self.non_canonical_na, "to_dict") else self.non_canonical_na
+            )
+        if self.non_canonical_translation is not None:
+            result["non_canonical_translation"] = (
+                self.non_canonical_translation.to_dict()
+                if hasattr(self.non_canonical_translation, "to_dict")
+                else self.non_canonical_translation
             )
         if self.metadata:
             result["metadata"] = self.metadata
@@ -985,6 +992,19 @@ class GFLAST:
                 ast.non_canonical_na = nc_data
             elif isinstance(nc_data, dict):
                 ast.non_canonical_na = NonCanonicalNAContract.from_dict(nc_data)
+
+        if "non_canonical_translation" in data:
+            nt_data = data["non_canonical_translation"]
+            if isinstance(nt_data, NonCanonicalTranslationContract):
+                ast.non_canonical_translation = nt_data
+            elif isinstance(nt_data, dict):
+                ast.non_canonical_translation = NonCanonicalTranslationContract.from_dict(nt_data)
+        elif "recoding_profile" in data:
+            nt_data = data["recoding_profile"]
+            if isinstance(nt_data, NonCanonicalTranslationContract):
+                ast.non_canonical_translation = nt_data
+            elif isinstance(nt_data, dict):
+                ast.non_canonical_translation = NonCanonicalTranslationContract.from_dict(nt_data)
 
         if "metadata" in data:
             ast.metadata = dict(data["metadata"])
@@ -7846,6 +7866,104 @@ class NonCanonicalNAContract:
         )
 
 
+# Non-Canonical Translation & Recoding Contract (extended codons / dual-anticodon tRNAs)
+class TRNAAnticodonArchitecture(str, Enum):
+    """tRNA anticodon loop topology supporting canonical and extended decoding."""
+
+    SINGLE_ANTICODON = "single_anticodon"
+    DUAL_ANTICODON_LOOP = "dual_anticodon_loop"
+    EXTENDED_ANTICODON_STEM = "extended_anticodon_stem"
+
+
+class TranslationEvidenceTier(str, Enum):
+    """Experimental evidence hierarchy for non-canonical translation claims."""
+
+    IN_SILICO_TRNA_PREDICTION = "in_silico_trna_prediction"
+    RIBO_SEQ_VERIFIED = "ribo_seq_verified"
+    MS_PROTEOMICS_VERIFIED = "ms_proteomics_verified"
+    IN_VITRO_RECONSTITUTED = "in_vitro_reconstituted"
+
+
+@dataclass
+class NonCanonicalTranslationContract:
+    """Declarative contract for extended-codon decoding and non-standard amino acids."""
+
+    contract_id: str
+    codon_length_nt: int = 3
+    trna_architecture: TRNAAnticodonArchitecture | str = TRNAAnticodonArchitecture.SINGLE_ANTICODON
+    evidence_tier: TranslationEvidenceTier | str = TranslationEvidenceTier.IN_SILICO_TRNA_PREDICTION
+    non_standard_amino_acids: list[str] = field(default_factory=list)
+    source_organism_or_virus: str = ""
+    allow_triplet_watermarking: bool = False
+    confirmed_recoding_claim: bool = False
+    artifact_ref: ArtifactRef | dict[str, Any] | str | None = None
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Convert to dictionary representation."""
+        arch_val = (
+            self.trna_architecture.value
+            if isinstance(self.trna_architecture, TRNAAnticodonArchitecture)
+            else str(self.trna_architecture)
+        )
+        ev_val = (
+            self.evidence_tier.value
+            if isinstance(self.evidence_tier, TranslationEvidenceTier)
+            else str(self.evidence_tier)
+        )
+        result: dict[str, Any] = {
+            "contract_id": self.contract_id,
+            "codon_length_nt": self.codon_length_nt,
+            "trna_architecture": arch_val,
+            "evidence_tier": ev_val,
+            "non_standard_amino_acids": list(self.non_standard_amino_acids),
+            "allow_triplet_watermarking": self.allow_triplet_watermarking,
+            "confirmed_recoding_claim": self.confirmed_recoding_claim,
+            "metadata": dict(self.metadata),
+        }
+        if self.source_organism_or_virus:
+            result["source_organism_or_virus"] = self.source_organism_or_virus
+        if self.artifact_ref is not None:
+            result["artifact_ref"] = (
+                self.artifact_ref.to_dict() if hasattr(self.artifact_ref, "to_dict") else self.artifact_ref
+            )
+        return result
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> NonCanonicalTranslationContract:
+        """Create NonCanonicalTranslationContract from dictionary."""
+        raw_arch = str(data.get("trna_architecture", TRNAAnticodonArchitecture.SINGLE_ANTICODON.value)).strip().lower()
+        try:
+            arch: TRNAAnticodonArchitecture | str = TRNAAnticodonArchitecture(raw_arch)
+        except ValueError:
+            arch = raw_arch
+
+        raw_ev = str(data.get("evidence_tier", TranslationEvidenceTier.IN_SILICO_TRNA_PREDICTION.value)).strip().lower()
+        try:
+            ev: TranslationEvidenceTier | str = TranslationEvidenceTier(raw_ev)
+        except ValueError:
+            ev = raw_ev
+
+        raw_ref = data.get("artifact_ref")
+        ref: ArtifactRef | dict[str, Any] | str | None = (
+            ArtifactRef.from_dict(raw_ref) if isinstance(raw_ref, dict) else raw_ref
+        )
+        return cls(
+            contract_id=str(data.get("contract_id", data.get("name", ""))).strip(),
+            codon_length_nt=int(data.get("codon_length_nt", 3)),
+            trna_architecture=arch,
+            evidence_tier=ev,
+            non_standard_amino_acids=[
+                str(aa).strip() for aa in data.get("non_standard_amino_acids", []) if str(aa).strip()
+            ],
+            source_organism_or_virus=str(data.get("source_organism_or_virus", "")).strip(),
+            allow_triplet_watermarking=bool(data.get("allow_triplet_watermarking", False)),
+            confirmed_recoding_claim=bool(data.get("confirmed_recoding_claim", False)),
+            artifact_ref=ref,
+            metadata=dict(data.get("metadata", {})),
+        )
+
+
 # Export all public types
 __all__ = [
     # Enums
@@ -8046,6 +8164,9 @@ __all__ = [
     "TherapeuticRole",
     "DetectionEvidenceTier",
     "NonCanonicalNAContract",
+    "TRNAAnticodonArchitecture",
+    "TranslationEvidenceTier",
+    "NonCanonicalTranslationContract",
     # Validation types
     "ValidationError",
     "ValidationResult",

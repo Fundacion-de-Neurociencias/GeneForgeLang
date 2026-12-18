@@ -186,6 +186,8 @@ class EnhancedSemanticValidator:
             "cross_modal_cell_bridge",
             "non_canonical_na",
             "nc_structure",
+            "non_canonical_translation",
+            "recoding_profile",
         }
         found_blocks = set(ast.keys()) & main_blocks
 
@@ -310,6 +312,8 @@ class EnhancedSemanticValidator:
                 self._validate_cell_alignment_block(block_content)
             elif block_name in ("non_canonical_na", "nc_structure"):
                 self._validate_non_canonical_na_block(block_content)
+            elif block_name in ("non_canonical_translation", "recoding_profile"):
+                self._validate_non_canonical_translation_block(block_content)
             elif block_name == "pathways":
                 # Pathways are validated during collection
                 pass
@@ -3304,6 +3308,56 @@ class EnhancedSemanticValidator:
             )
 
         self._store_block_contract("non_canonical_na", block)
+
+    def _validate_non_canonical_translation_block(self, block: Any) -> None:
+        """Validate non_canonical_translation / recoding_profile block."""
+        from geneforgelang.core.gftypes import NonCanonicalTranslationContract
+        from geneforgelang.core.non_canonical_translation import NonCanonicalTranslationAuditor
+
+        if hasattr(block, "to_dict"):
+            block = block.to_dict()
+
+        if not isinstance(block, dict):
+            self.result.add_error(
+                "non_canonical_translation block must be a dictionary or NonCanonicalTranslationContract",
+                ErrorCodes.SEMANTIC_INVALID_FIELD_TYPE,
+            ).add_fix(
+                "Format non_canonical_translation as a dictionary with contract_id, codon_length_nt, "
+                "trna_architecture, and evidence_tier"
+            )
+            return
+
+        contract_id = block.get("contract_id", block.get("name"))
+        if not contract_id or not str(contract_id).strip():
+            self.result.add_error(
+                "non_canonical_translation block must define a non-empty 'contract_id'",
+                ErrorCodes.SEMANTIC_MISSING_REQUIRED_FIELD,
+            ).add_fix("Provide a unique identifier string for contract_id")
+
+        contract = NonCanonicalTranslationContract.from_dict(block)
+        report = NonCanonicalTranslationAuditor.audit(contract)
+
+        for violation in report.violations:
+            self.result.add_error(
+                violation,
+                ErrorCodes.SEMANTIC_CONTRACT_MISMATCH,
+            ).add_fix(
+                "Ensure codon_length_nt (3..16), evidence_tier, and triplet-watermarking guards "
+                "satisfy all non-canonical translation invariants"
+            )
+
+        if (contract.codon_length_nt != 3 or contract.non_standard_amino_acids) and (
+            "biosecurity_watermark" in self.symbol_table
+        ):
+            wm_contract = self.symbol_table["biosecurity_watermark"].get("contract", {})
+            if str(wm_contract.get("algorithm", "")).lower() == "synonymous_codon_hmac":
+                self.result.add_error(
+                    "synonymous_codon_hmac watermarking is incompatible with non-canonical translation "
+                    "(codon_length_nt != 3 or non_standard_amino_acids).",
+                    ErrorCodes.SEMANTIC_CONTRACT_MISMATCH,
+                ).add_fix("Disable synonymous_codon_hmac or use standard 3-nt canonical codons")
+
+        self._store_block_contract("non_canonical_translation", block)
 
     def _store_block_contract(self, block_name: str, contract: dict[str, Any]) -> None:
         """Store block contract in symbol table for compatibility checking."""
