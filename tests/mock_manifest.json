@@ -1,0 +1,1 @@
+{"deprecations": {"module1.Class1": {"migration": "Use module2.Class2 instead", "sunset_version": "1.0.0"}}}
