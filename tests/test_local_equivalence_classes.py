@@ -46,11 +46,7 @@ def _module_defined_objects() -> dict[str, Any]:
 
 
 def _module_defined_callables() -> dict[str, Callable[..., Any]]:
-    return {
-        name: obj
-        for name, obj in _module_defined_objects().items()
-        if callable(obj)
-    }
+    return {name: obj for name, obj in _module_defined_objects().items() if callable(obj)}
 
 
 def _resolve(names: tuple[str, ...]) -> tuple[str | None, Any]:

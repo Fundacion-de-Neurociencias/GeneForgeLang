@@ -70,9 +70,7 @@ def test_audit_ast_is_stable_across_deep_copies():
     """Deep copies of a structure do not change its audit result."""
     node = {
         "kind": "Program",
-        "body": [
-            {"kind": "Block", "body": [{"kind": "Block", "body": [{"kind": "Return"}]}]}
-        ],
+        "body": [{"kind": "Block", "body": [{"kind": "Block", "body": [{"kind": "Return"}]}]}],
     }
     expected = audit_ast(node)
     assert audit_ast(copy.deepcopy(node)) == expected
