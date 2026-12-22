@@ -1,0 +1,32 @@
+{
+  "extension_name": "interaction_evidence",
+  "version": "1.0.0",
+  "description": "Provider-neutral metadata-only interop contract for spatio-temporal molecular interaction trajectories (e.g., MD-derived engagement strings such as STRIPES).",
+  "scoring": {
+    "dimensions": {
+      "irreducibility_depth": {
+        "score": 4,
+        "justification": "Ordered spatio-temporal interaction trajectories carry sequential contact information that cannot be reduced to a static binary INTERACTS edge without losing activity-cliff distinctions (RFC 003 I-INT-1). Restricted strictly to metadata annotation."
+      },
+      "ontological_neutrality": {
+        "score": 5,
+        "justification": "Strictly metadata-only outer-layer attachment. Does not register ontology terms, alter the EpistemicState lattice, promote scores to TruthSupport, or introduce causal primitives."
+      },
+      "provider_abstraction_purity": {
+        "score": 5,
+        "justification": "Zero provider-specific keywords or token vocabularies in the schema. Encodings such as STRIPES appear only as opaque string metadata on InteractionTrajectoryRefNode."
+      },
+      "primitive_necessity": {
+        "score": 3,
+        "justification": "Explicit metadata nodes statically validate participant roles, trajectory reference provenance, non-trivial single-token perturbations, and bounded non-causal scores required by ADR-0002 section 5."
+      },
+      "sunsetability_confidence": {
+        "score": 5,
+        "justification": "Completely isolated from the core parser, validator, semantic runtime, and Lean 4 core. Removing this directory leaves core GFL 100% intact."
+      }
+    },
+    "total_score": 22,
+    "threshold_evaluation": "NORMAL_REVIEW",
+    "notes": "Score is above the threshold of 20 and preserves ADR-0002 syntactic minimality and non-promotion invariants."
+  }
+}

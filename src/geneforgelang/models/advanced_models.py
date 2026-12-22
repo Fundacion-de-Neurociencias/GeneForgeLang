@@ -12,7 +12,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from gfl.enhanced_inference_engine import (
+from geneforgelang.core.enhanced_inference_engine import (
     BaseMLModel,
     InferenceResult,
     ModelConfig,

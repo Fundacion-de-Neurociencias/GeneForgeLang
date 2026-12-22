@@ -85,12 +85,14 @@ context:
 
 #### 3.1 Feedback is indexed by transition step
 
-Causal relations (`REGULATES`, `CAUSES`, and §3.2 `JOINTLY_CAUSES`) may carry an optional step index `at` referring to the `TRANSITION_VECTOR` of `state_space.md` §4:
+Causal and physical relations (`REGULATES`, `CAUSES`, `INTERACTS`, and §3.2 `JOINTLY_CAUSES`) may carry an optional step index `at` referring to the `TRANSITION_VECTOR` of `state_space.md` §4:
 
 ```yaml
 - REGULATES: { source: LINC_X, target: GENE_Y, at: t }
 - REGULATES: { source: GENE_Y, target: LINC_X, at: t+1 }
 ```
+
+**Molecular interaction trajectories (`INTERACTS` at `ATOMIC`/`MOLECULAR`).** At the `ATOMIC` and `MOLECULAR` sub-scales (§1), `INTERACTS(A, B)` MAY likewise be indexed by transition step `at` and scoped by a `ContextState` (§2) to denote ordered engagement trajectories rather than collapsing them to a single static binding edge. GFL intentionally does **not** define a provider-specific trajectory encoding or token vocabulary (for example, MD-derived string representations such as STRIPES); such encodings MUST remain external, metadata-only adapters normalized to provider-neutral IR ([ADR-0002](../adr/0002-syntactic-minimality.md) §3).
 
 **Rule (acyclic unrolling).** Let the *unrolled graph* have one node per pair `(entity, step)` and one edge `(A, t) → (B, t+δ)` per relation, where `δ = 0` for relations without `at` and `δ ≥ 1` for relations that declare a later step for the target. A causal graph is valid if and only if its unrolled graph is acyclic.
 
@@ -192,6 +194,8 @@ These invariants follow from §1–§4. They are stated so that they can be prov
 | I-EV-1 | Missing evidence never yields `CONTRADICTED`; an unsatisfied bridge yields `UNSUPPORTED`. |
 | I-EV-2 | No score promotion: no model score enters the satisfaction test except through declared `ObservabilityProfile` bounds, and no score sets `TruthSupport` directly ([ADR-0002](../adr/0002-syntactic-minimality.md) §5). |
 | I-EV-3 | Bridge monotonicity: adding a satisfying contract never lowers the `TruthSupport` a bridge yields; removing or invalidating one never raises it. |
+| I-INT-1 | Non-collapsing dynamic equivalence: two interaction trajectories distinct under step-indexed engagement ordering may share the same static `INTERACTS(A, B)` projection; static projection is not injective and does not imply functional equivalence. |
+| I-INT-2 | Non-promotion of trajectory metadata: trajectory encodings, similarity scores, entropy statistics, and generative ligand proposals remain `metadata_only` and never alter `TruthSupport`, `EpistemicStatus`, or experimental validation without exogenous evidence ([ADR-0002](../adr/0002-syntactic-minimality.md) §5). |
 
 ---
 
@@ -204,6 +208,7 @@ These invariants follow from §1–§4. They are stated so that they can be prov
 | Step index `at` | No. Without it, feedback is indistinguishable from an illegal instantaneous loop. Implemented as an optional attribute on existing relations, not a new relation. | Add attribute. |
 | `JOINTLY_CAUSES` | No. A set of binary `CAUSES` edges states that each source suffices; the conjunction is lost. This is formal loss. | Add (one relation). |
 | `purpose`, `evidence_requirements`, `bridge_path` | Partially. They extend the existing `hypothesis` block instead of adding a block. | Add optional fields. |
+| Step-indexed `INTERACTS` (molecular engagement) | No new primitive. Reuses existing `INTERACTS`, `at` and `ContextState`; provider-specific trajectory strings live in the isolated `interaction_evidence` metadata extension. | Reuse existing; isolate encodings. |
 
 No provider-specific syntax is introduced. No construct carries causal inference rules, scoring functions or search strategies.
 

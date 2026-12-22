@@ -188,6 +188,7 @@ class EnhancedSemanticValidator:
             "nc_structure",
             "non_canonical_translation",
             "recoding_profile",
+            "loci",
         }
         found_blocks = set(ast.keys()) & main_blocks
 
@@ -203,7 +204,7 @@ class EnhancedSemanticValidator:
             error.add_context("available_blocks", list(main_blocks))
 
         # Check for unknown top-level keys
-        valid_top_level = main_blocks | {"metadata", "imports", "exports", "output"}
+        valid_top_level = main_blocks | {"metadata", "imports", "import_schemas", "exports", "output", "sequences"}
         unknown_keys = set(ast.keys()) - valid_top_level
 
         for key in unknown_keys:
@@ -314,6 +315,8 @@ class EnhancedSemanticValidator:
                 self._validate_non_canonical_na_block(block_content)
             elif block_name in ("non_canonical_translation", "recoding_profile"):
                 self._validate_non_canonical_translation_block(block_content)
+            elif block_name == "loci":
+                self._validate_loci_block(block_content)
             elif block_name == "pathways":
                 # Pathways are validated during collection
                 pass
@@ -322,8 +325,9 @@ class EnhancedSemanticValidator:
                 pass
 
     def _collect_entity_definitions(self, ast: dict[str, Any]) -> None:
-        """Collect pathway and complex definitions for reference validation."""
+        """Collect pathway, complex, and context definitions for reference validation."""
         self.entity_registry = {}
+        self._current_context = ast.get("context") if isinstance(ast.get("context"), dict) else {}
 
         # Debug: Print AST
         print(f"AST keys: {list(ast.keys())}")
@@ -339,13 +343,14 @@ class EnhancedSemanticValidator:
                 ).add_fix("Format pathways as a dictionary mapping names to pathway definitions")
             else:
                 self.entity_registry["pathways"] = pathways
-                # Validate pathway structure
+                # Validate pathway structure (dict definition or list of gene symbols per v1.2.0)
                 for pathway_name, pathway_def in pathways.items():
-                    if not isinstance(pathway_def, dict):
+                    is_gene_list = isinstance(pathway_def, list) and all(isinstance(g, str) for g in pathway_def)
+                    if not isinstance(pathway_def, dict) and not is_gene_list:
                         self.result.add_error(
-                            f"Pathway '{pathway_name}' must be a dictionary",
+                            f"Pathway '{pathway_name}' must be a dictionary or list of gene symbols",
                             ErrorCodes.SEMANTIC_INVALID_FIELD_TYPE,
-                        ).add_fix(f"Format pathway '{pathway_name}' as a dictionary")
+                        ).add_fix(f"Format pathway '{pathway_name}' as a dictionary or list of gene symbol strings")
 
         # Collect complexes
         if "complexes" in ast:
@@ -516,22 +521,136 @@ class EnhancedSemanticValidator:
                     f"Rule {i} missing required 'if' field",
                     ErrorCodes.SEMANTIC_MISSING_REQUIRED_FIELD,
                 ).add_fix(f"Add 'if: <condition>' to rule {i}")
-            elif not isinstance(rule["if"], dict):
+            elif not isinstance(rule["if"], (dict, list)):
                 self.result.add_error(
-                    f"Rule {i} 'if' field must be a dictionary",
+                    f"Rule {i} 'if' field must be a dictionary or list",
                     ErrorCodes.SEMANTIC_INVALID_FIELD_TYPE,
-                ).add_fix(f"Format 'if' field as a dictionary in rule {i}")
+                ).add_fix(f"Format 'if' field as a dictionary or list in rule {i}")
+            elif isinstance(rule["if"], list):
+                self._validate_spatial_predicates(i, rule["if"])
 
             if "then" not in rule:
                 self.result.add_error(
                     f"Rule {i} missing required 'then' field",
                     ErrorCodes.SEMANTIC_MISSING_REQUIRED_FIELD,
                 ).add_fix(f"Add 'then: <consequence>' to rule {i}")
-            elif not isinstance(rule["then"], dict):
+            elif not isinstance(rule["then"], (dict, list)):
                 self.result.add_error(
-                    f"Rule {i} 'then' field must be a dictionary",
+                    f"Rule {i} 'then' field must be a dictionary or list",
                     ErrorCodes.SEMANTIC_INVALID_FIELD_TYPE,
-                ).add_fix(f"Format 'then' field as a dictionary in rule {i}")
+                ).add_fix(f"Format 'then' field as a dictionary or list in rule {i}")
+
+    def _validate_spatial_predicates(self, rule_index: int, conditions: list[Any]) -> None:
+        """Validate typed spatial predicates inside list-valued rule 'if' clauses."""
+        predicate_requirements = {
+            "is_within": ("element", "locus"),
+            "distance_between": ("element_a", "element_b"),
+            "is_in_contact": ("element_a", "element_b", "hic_map"),
+        }
+        logical_combinators = {"not", "and", "or"}
+        for j, cond in enumerate(conditions):
+            if not isinstance(cond, dict) or "type" not in cond:
+                continue
+            pred_type = cond["type"]
+            if pred_type in logical_combinators:
+                nested = cond.get("conditions")
+                if isinstance(nested, list):
+                    self._validate_spatial_predicates(rule_index, nested)
+                elif isinstance(cond.get("condition"), dict):
+                    self._validate_spatial_predicates(rule_index, [cond["condition"]])
+                continue
+            if pred_type not in predicate_requirements:
+                self.result.add_error(
+                    f"Rule {rule_index} condition {j} uses unknown spatial predicate type '{pred_type}'",
+                    ErrorCodes.SEMANTIC_INVALID_FIELD_TYPE,
+                ).add_fix(f"Use one of: {', '.join(sorted(predicate_requirements))}")
+                continue
+            for req_field in predicate_requirements[pred_type]:
+                if req_field not in cond:
+                    self.result.add_error(
+                        f"Rule {rule_index} spatial predicate '{pred_type}' missing required field '{req_field}'",
+                        ErrorCodes.SEMANTIC_MISSING_REQUIRED_FIELD,
+                    ).add_fix(f"Add '{req_field}: <value>' to '{pred_type}' predicate")
+
+    def _validate_loci_block(self, loci_block: Any) -> None:
+        """Validate the v1.3.0 / v1.5.0 loci block structure."""
+        if not isinstance(loci_block, list):
+            self.result.add_error(
+                "Loci block must be a list of locus definitions",
+                ErrorCodes.SEMANTIC_INVALID_FIELD_TYPE,
+            ).add_fix("Format loci as a list of dictionaries with id, chromosome, start, and end fields")
+            return
+
+        for i, locus in enumerate(loci_block):
+            if not isinstance(locus, dict):
+                self.result.add_error(
+                    f"Locus {i} must be a dictionary",
+                    ErrorCodes.SEMANTIC_INVALID_FIELD_TYPE,
+                ).add_fix(f"Format locus {i} as a dictionary")
+                continue
+
+            for req_field in ("id", "chromosome", "start", "end"):
+                if req_field not in locus:
+                    self.result.add_error(
+                        f"Locus {i} missing required '{req_field}' field",
+                        ErrorCodes.SEMANTIC_MISSING_REQUIRED_FIELD,
+                    ).add_fix(f"Add '{req_field}: <value>' to locus {i}")
+
+            if "id" in locus and not isinstance(locus["id"], str):
+                self.result.add_error(
+                    f"Locus {i} 'id' must be a string",
+                    ErrorCodes.TYPE_INVALID_TYPE,
+                )
+            if "chromosome" in locus and not isinstance(locus["chromosome"], str):
+                self.result.add_error(
+                    f"Locus {i} 'chromosome' must be a string",
+                    ErrorCodes.TYPE_INVALID_TYPE,
+                )
+
+            start = locus.get("start")
+            end = locus.get("end")
+            if "start" in locus and (not isinstance(start, int) or isinstance(start, bool)):
+                self.result.add_error(
+                    f"Locus {i} 'start' must be an integer",
+                    ErrorCodes.TYPE_INVALID_TYPE,
+                )
+            if "end" in locus and (not isinstance(end, int) or isinstance(end, bool)):
+                self.result.add_error(
+                    f"Locus {i} 'end' must be an integer",
+                    ErrorCodes.TYPE_INVALID_TYPE,
+                )
+            if (
+                isinstance(start, int)
+                and not isinstance(start, bool)
+                and isinstance(end, int)
+                and not isinstance(end, bool)
+                and start > end
+            ):
+                self.result.add_error(
+                    f"Locus {i} has start ({start}) greater than end ({end})",
+                    ErrorCodes.SEMANTIC_INVALID_FIELD_TYPE,
+                ).add_fix("Ensure start <= end for genomic locus coordinates")
+
+            if "haplotype_panel" in locus and not isinstance(locus["haplotype_panel"], str):
+                self.result.add_error(
+                    f"Locus {i} 'haplotype_panel' must be a string path",
+                    ErrorCodes.TYPE_INVALID_TYPE,
+                )
+
+            if "elements" in locus:
+                elements = locus["elements"]
+                if not isinstance(elements, list):
+                    self.result.add_error(
+                        f"Locus {i} 'elements' must be a list",
+                        ErrorCodes.SEMANTIC_INVALID_FIELD_TYPE,
+                    )
+                else:
+                    for j, elem in enumerate(elements):
+                        if not isinstance(elem, dict) or "id" not in elem or "type" not in elem:
+                            self.result.add_error(
+                                f"Locus {i} element {j} must be a dictionary with 'id' and 'type'",
+                                ErrorCodes.SEMANTIC_INVALID_FIELD_TYPE,
+                            )
 
     def _validate_hypothesis_block(self, hypothesis_block: Any) -> None:
         """Validate the hypothesis block structure."""
@@ -549,12 +668,16 @@ class EnhancedSemanticValidator:
                 ErrorCodes.SEMANTIC_MISSING_REQUIRED_FIELD,
             ).add_fix("Add 'id: <hypothesis_id>' to hypothesis")
 
-        if "description" not in hypothesis_block:
+        if_clauses = hypothesis_block.get("if")
+        has_apply_edit = isinstance(if_clauses, list) and any(
+            isinstance(item, dict) and "apply_edit" in item for item in if_clauses
+        )
+        if "description" not in hypothesis_block and not has_apply_edit:
             self.result.add_error(
                 "Hypothesis missing required 'description' field",
                 ErrorCodes.SEMANTIC_MISSING_REQUIRED_FIELD,
             ).add_fix("Add 'description: <hypothesis_description>' to hypothesis")
-        elif not isinstance(hypothesis_block["description"], str):
+        elif "description" in hypothesis_block and not isinstance(hypothesis_block["description"], str):
             self.result.add_error(
                 "Hypothesis 'description' field must be a string",
                 ErrorCodes.SEMANTIC_INVALID_FIELD_TYPE,
@@ -3582,8 +3705,10 @@ class EnhancedSemanticValidator:
             ).add_fix("Format the experiment block as a YAML dictionary")
             return
 
-        # Required fields
-        required_fields = ["tool", "type"]
+        # Required fields ('type' may be omitted when 'validates_hypothesis' or 'operation' is provided)
+        required_fields = (
+            ["tool"] if ("validates_hypothesis" in experiment or "operation" in experiment) else ["tool", "type"]
+        )
         for field in required_fields:
             if field not in experiment:
                 error = self.result.add_error(
@@ -3604,7 +3729,7 @@ class EnhancedSemanticValidator:
 
         # Validate params if present
         if "params" in experiment:
-            self._validate_experiment_params(experiment["params"])
+            self._validate_experiment_params(experiment["params"], experiment_type=experiment.get("type"))
 
         # Check tool-type compatibility
         if "tool" in experiment and "type" in experiment:
@@ -3617,6 +3742,9 @@ class EnhancedSemanticValidator:
         # Validate hypothesis reference if present
         if "validates_hypothesis" in experiment:
             self._validate_hypothesis_reference(experiment["validates_hypothesis"])
+
+        # Core semantics: detect knockout of a gene declared ESSENTIAL in context.invariants
+        self._validate_essential_gene_viability(experiment)
 
     def _validate_hypothesis_reference(self, hypothesis_id: Any) -> None:
         """Validate hypothesis reference in experiment or analysis blocks."""
@@ -3761,7 +3889,7 @@ class EnhancedSemanticValidator:
             error.add_fix(f"Use one of: {', '.join(valid_types)}")
             error.add_context("valid_types", list(valid_types))
 
-    def _validate_experiment_params(self, params: Any) -> None:
+    def _validate_experiment_params(self, params: Any, experiment_type: Optional[str] = None) -> None:
         """Validate experiment parameters."""
         if not isinstance(params, dict):
             self.result.add_error(
@@ -3777,7 +3905,12 @@ class EnhancedSemanticValidator:
             "replicates": int,
             "target_gene": str,
             "guide_rna": str,
+            "sequence": str,
+            "target_locus": str,
         }
+
+        iupac_dna = set("ACGTRYSWKMBDHVN")
+        ambiguous_repeat_families = {"HERV-K", "HERVK", "ALU", "LINE-1", "LINE1", "L1", "SINE", "SVA"}
 
         for param_name, param_value in params.items():
             # Skip validation for parameter injection (${...} syntax)
@@ -3803,6 +3936,66 @@ class EnhancedSemanticValidator:
                     error.add_fix(f"Change '{param_name}' to a {type_names} value")
                     error.add_context("parameter", param_name)
                     error.add_context("expected_type", type_names)
+                    continue
+
+            # Core semantics: IUPAC DNA sequence validation for genomic/DNA experiment types only
+            dna_experiment_types = {"gene_editing", "dna_sequencing", "pcr", "crispr", "editing", "sequencing"}
+            if (
+                param_name == "sequence"
+                and isinstance(param_value, str)
+                and isinstance(experiment_type, str)
+                and experiment_type.strip().lower() in dna_experiment_types
+            ):
+                invalid_chars = sorted({ch for ch in param_value.upper() if ch not in iupac_dna})
+                if invalid_chars:
+                    self.result.add_error(
+                        f"Sequence contains non-IUPAC DNA characters: {', '.join(invalid_chars)}",
+                        ErrorCodes.INVALID_SEQUENCE,
+                    ).add_fix(
+                        "Use valid IUPAC DNA nucleotide characters only (A, C, G, T, R, Y, S, W, K, M, B, D, H, V, N)"
+                    )
+
+            # Core semantics: detect ambiguous multi-copy repeat locus targets without disambiguation
+            if (
+                param_name == "target_locus"
+                and isinstance(param_value, str)
+                and param_value.strip().upper() in ambiguous_repeat_families
+            ):
+                self.result.add_error(
+                    f"Target locus '{param_value}' refers to a multi-copy repeat family without copy or coordinate disambiguation",
+                    ErrorCodes.AMBIGUOUS_TARGET,
+                ).add_fix(f"Specify an unambiguous locus coordinate or unique copy identifier for '{param_value}'")
+
+    def _validate_essential_gene_viability(self, experiment: dict[str, Any]) -> None:
+        """Detect knockout experiments targeting a gene marked ESSENTIAL in context.invariants."""
+        context = getattr(self, "_current_context", None)
+        if not isinstance(context, dict):
+            return
+        invariants = context.get("invariants")
+        if not isinstance(invariants, list):
+            return
+        params = experiment.get("params")
+        if not isinstance(params, dict):
+            return
+        strategy = params.get("strategy")
+        target_gene = params.get("target_gene")
+        if not isinstance(strategy, str) or strategy.strip().lower() != "knockout":
+            return
+        if not isinstance(target_gene, str):
+            return
+        for inv in invariants:
+            if not isinstance(inv, dict):
+                continue
+            if (
+                str(inv.get("status", "")).upper() == "ESSENTIAL"
+                and str(inv.get("gene", "")).upper() == target_gene.strip().upper()
+            ):
+                self.result.add_error(
+                    f"Knockout of gene '{target_gene}' violates essentiality invariant '{inv.get('id', 'unnamed')}'",
+                    ErrorCodes.VIABILITY_VIOLATION,
+                ).add_fix(
+                    f"Use a non-lethal perturbation strategy or remove the knockout on essential gene '{target_gene}'"
+                )
 
     def _is_entity_reference(self, value: str) -> bool:
         """Check if a string value is an entity reference (e.g., pathway(UreaCycle))."""
@@ -3909,15 +4102,18 @@ class EnhancedSemanticValidator:
             ).add_fix("Format the analysis block as a YAML dictionary")
             return
 
-        # Required strategy field
-        if "strategy" not in analysis:
+        # Required strategy field (v1.2.0 allows 'tool' as an alternative to 'strategy')
+        if "strategy" not in analysis and "tool" not in analysis:
             error = self.result.add_error(
                 "Missing required field 'strategy' in analysis block",
                 ErrorCodes.SEMANTIC_MISSING_REQUIRED_FIELD,
             )
             error.add_fix("Add 'strategy: <analysis_type>' to the analysis block")
-        else:
+        elif "strategy" in analysis:
             self._validate_analysis_strategy(analysis["strategy"])
+
+        if "params" in analysis:
+            self._validate_experiment_params(analysis["params"])
 
         # Validate IO contract if present
         if "contract" in analysis:
@@ -4821,13 +5017,36 @@ class EnhancedSemanticValidator:
                     error.add_fix("Use valid identifier like ${valid_param_name}")
 
     def _validate_simulate_block(self, simulate: Any) -> None:
-        """Validate simulate block."""
-        if not isinstance(simulate, bool):
-            error = self.result.add_error(
-                f"Simulate must be a boolean, got {type(simulate).__name__}",
-                ErrorCodes.TYPE_INVALID_TYPE,
-            )
-            error.add_fix("Use 'true' or 'false' for the simulate value")
+        """Validate simulate block (legacy boolean or v1.3.0 / v1.4.0 mapping)."""
+        if isinstance(simulate, bool):
+            return
+        if isinstance(simulate, dict):
+            if "action" not in simulate:
+                self.result.add_error(
+                    "Missing required field 'action' in simulate block",
+                    ErrorCodes.SEMANTIC_MISSING_REQUIRED_FIELD,
+                ).add_fix("Add 'action: {...}' to the simulate block")
+            elif simulate["action"] is not None and not isinstance(simulate["action"], dict):
+                self.result.add_error(
+                    f"Simulate 'action' must be a dictionary or null, got {type(simulate['action']).__name__}",
+                    ErrorCodes.TYPE_INVALID_TYPE,
+                )
+            if "query" not in simulate:
+                self.result.add_error(
+                    "Missing required field 'query' in simulate block",
+                    ErrorCodes.SEMANTIC_MISSING_REQUIRED_FIELD,
+                ).add_fix("Add 'query: [...]' to the simulate block")
+            elif not isinstance(simulate["query"], list):
+                self.result.add_error(
+                    f"Simulate 'query' must be a list, got {type(simulate['query']).__name__}",
+                    ErrorCodes.TYPE_INVALID_TYPE,
+                )
+            return
+        error = self.result.add_error(
+            f"Simulate must be a boolean or dictionary, got {type(simulate).__name__}",
+            ErrorCodes.TYPE_INVALID_TYPE,
+        )
+        error.add_fix("Use 'true'/'false' or a simulate mapping with 'action' and optional 'query'")
 
     def _validate_branch_block(self, branch: Any) -> None:
         """Validate branch block."""

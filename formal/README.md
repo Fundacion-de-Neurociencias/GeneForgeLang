@@ -16,6 +16,7 @@ Pinned in [`lean-toolchain`](lean-toolchain) to `leanprover/lean4:v4.36.0`.
 - [`GFLFormal/MultiscaleRFC003.lean`](GFLFormal/MultiscaleRFC003.lean) (invariants from RFC 003):
   - `ScaleLevel` total order (`le_refl`, `le_trans`, `le_antisymm`, `le_total`).
   - Cross-scale bridge invariants (`bridge_never_contradicted`, `bridge_unsatisfied_is_unsupported`, `bridge_monotone_add`).
+  - Interaction trajectory invariants (`static_projection_not_injective`, `trajectory_metadata_no_score_promotion`).
 
 ## Running Locally (macOS / Mac Studio / Windows / Linux)
 

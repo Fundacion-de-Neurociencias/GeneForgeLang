@@ -1,0 +1,26 @@
+# Schema definitions for Locityper targeted haplotyping (GFL v1.5.0)
+schemas:
+  BAM:
+    type: "File"
+    description: "Binary Alignment Map (BAM) file containing aligned sequencing reads."
+    attributes:
+      path:
+        type: "str"
+        required: false
+
+  LocusGenotypeResult:
+    type: "StructuredData"
+    description: "Diploid haplotype genotyping result produced by Locityper for a target locus."
+    attributes:
+      haplotype1_id:
+        type: "str"
+        required: false
+      haplotype2_id:
+        type: "str"
+        required: false
+      quality_value:
+        type: "float"
+        required: false
+      confidence_score:
+        type: "float"
+        required: false

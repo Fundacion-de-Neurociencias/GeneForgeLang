@@ -93,7 +93,7 @@ class GFLServerManager:
     def add_api_server(self, host: str = "127.0.0.1", port: int = 8000, reload: bool = False) -> None:
         """Add API server to management."""
         try:
-            from gfl.api_server import run_server
+            from geneforgelang.web.server import run_server
 
             server = ServerProcess(
                 name="api",
@@ -114,7 +114,7 @@ class GFLServerManager:
     ) -> None:
         """Add web interface to management."""
         try:
-            from gfl.web_interface import launch_web_interface
+            from geneforgelang.web.interface import launch_web_interface
 
             server = ServerProcess(
                 name="web",

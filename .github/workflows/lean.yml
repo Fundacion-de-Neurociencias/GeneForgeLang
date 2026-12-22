@@ -1,0 +1,36 @@
+name: Lean 4 Formal Verification
+
+on:
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'formal/**'
+      - '.github/workflows/lean.yml'
+  push:
+    branches: [ main ]
+    paths:
+      - 'formal/**'
+      - '.github/workflows/lean.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lean-build:
+    name: Build formal proofs (lake build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: formal
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install elan (Lean toolchain manager)
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Build Lean 4 package
+        run: lake build

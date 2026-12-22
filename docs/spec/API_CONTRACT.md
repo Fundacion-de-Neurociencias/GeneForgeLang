@@ -11,7 +11,7 @@ GFL is a research tool. It is not for clinical use and gives no legal advice.
 - The grammar: `grammar_version`, the top-level constructs `parse()` accepts, and what `parse()` returns for each conformance sample of that version. Conformance directories above `grammar_version` describe constructs the validator does not implement yet; they are listed as `unimplemented_suites`.
 - An evidence label for every function: `computed` (deterministic result) or `simulated` (not measured; see the reason in the snapshot). `measured` and `stub` are valid labels too. A function with no label fails the build.
 
-Anything else is private, including the CLI output layout, the web apps and the plugin internals. The facade `geneforgelang.parse` is planned (feature F010); when it lands it joins this contract.
+Anything else is private, including the CLI output layout, the web apps and the plugin internals. The top-level facade (`geneforgelang.parse`, `validate`, `execute`, `infer`) re-exports `geneforgelang.core.api`.
 
 ## Provenance of simulated output
 

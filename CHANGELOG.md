@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- **F010 (top-level public API & plugin registry import)**:
+  - `src/geneforgelang/__init__.py` now re-exports `parse`, `validate`, `execute`, and `infer` from `geneforgelang.core.api`.
+  - Fixed `src/geneforgelang/plugins/plugin_registry.py` import from `src.geneforgelang.plugins.base` to `geneforgelang.plugins.base` so plugin registration works from an installed package.
+  - Updated `README.md` Quick Start and `docs/spec/API_CONTRACT.md`, and removed the obsolete F010 guard in `tests/docs/test_public_claims.py`.
+- **Legacy `gfl.*` imports in `web/` and `models/`**:
+  - Replaced stale `gfl.api`, `gfl.enhanced_inference_engine`, `gfl.models.advanced_models`, `gfl.api_server`, and `gfl.web_interface` imports in `src/geneforgelang/web/{server,interface,launcher}.py` and `src/geneforgelang/models/advanced_models.py` with `geneforgelang.*` equivalents.
 - The CI test job installs every first-party `gfl-plugin-*` package (so their entry points are registered) and `numpy`; the tensor-geometry tests skip when `numpy` (an `ml` extra) is absent.
 - `quality.yml`'s GeneForge-independence guard scanned `GeneForgeLang/src/`, a path that does not exist in this repository, so it never checked anything; it now scans `src/geneforgelang/` with the existing references listed explicitly.
 - `gfl-plugin-clawbio` required `geneforgelang>=2.0.0`, a version that does not exist; it now requires `geneforgelang>=1.0.0`.
@@ -18,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The CI Ruff gate runs `ruff check .` instead of `ruff check . --fix`, so fixable findings fail the build instead of being fixed silently in the runner.
 
 ### Changed
+- Contract 1.3.0: added core semantic error codes `INVALID_SEQUENCE`, `VIABILITY_VIOLATION`, and `AMBIGUOUS_TARGET` to `ErrorCodes`.
 - Contract 1.2.0: exposed geometric primitives (pairwise distances, contact maps, backbone frames, rigid transformations) with computed evidence labels.
 - Contract 1.1.0: provenance contract for simulated output:
   - New `geneforgelang.provenance` module: `Provenance` (`kind` of `measured`, `computed`, `simulated` or `stub`, plus `source` and `version`), `SimulatedComponentWarning`, `SimulatedInputError` and `list_simulated_components()`
@@ -39,6 +46,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Added a satellite plugin that launches an external, containerised Snakemake RNA-seq module through its `run.sh` and returns the paths, SHA-256 and provenance of the outputs declared in `gfl_outputs.json`.
   - `action` and `target` are mandatory; failed runs and missing or empty declared outputs raise `RnaseqModuleError`. No GFL core module changes.
   - The module and its Docker image are distributed separately.
+- **Real NumPy Gaussian Process `BayesianOptimizer` backend (`computed` provenance)**:
+  - Added `src/geneforgelang/plugins/builtin/gp_bayesian_optimizer.py` (`GaussianProcessBayesianOptimizer`) implementing an RBF-kernel Gaussian Process with Cholesky factorization and Expected Improvement (EI) / UCB acquisition over continuous and discrete search spaces, labelled `provenance.kind == "computed"`.
+  - Kept `example_implementations.BayesianOptimizer` unchanged and honestly labelled `"simulated"`.
+  - Added unit tests in `tests/unit/test_gp_bayesian_optimizer.py`.
+- **Simulate & large-scale editing conformance support (`27/36 → 36/36`)**:
+  - Supported call-style predicates in YAML list items (e.g., `- expression_is(gene: "FXN", level: "normal")`) in `src/geneforgelang/core/parser.py`.
+  - Extended `_validate_simulate_block` to accept v1.3.0/v1.4.0 dict form (`action` + optional `query`) alongside legacy boolean form.
+  - Added `sequences` as a valid top-level block, allowed optional `description` in `hypothesis`, and allowed omitting `experiment.type` when `operation` is provided (`delete`, `insert`, `invert`).
+  - Emptied `tests/conformance_suite/known_failures.json` (36/36 pass) and added unit tests in `tests/unit/test_simulate_and_editing_validation.py`.
+- **Loci, Locityper haplotyping & spatial predicates conformance support (`14/36 → 27/36`)**:
+  - Added `schema/locityper_types.yml` defining `BAM` and `LocusGenotypeResult`.
+  - Registered `loci` as a main block and `import_schemas` as a valid top-level block in `src/geneforgelang/core/validator.py`, with `_validate_loci_block` checking coordinates (`start <= end`), `elements`, and `haplotype_panel`.
+  - Allowed list-valued `if` and `then` clauses in `rules` blocks (v1.3.0 / v1.5.0 syntax) and added `_validate_spatial_predicates` for `is_within`, `distance_between`, `is_in_contact`, and logical combinators (`and`, `or`, `not`).
+  - Removed all 13 newly passing cases from `tests/conformance_suite/known_failures.json` and added unit tests in `tests/unit/test_loci_locityper_validation.py`.
+- **Core semantics & v1.2.0 conformance rules (`9/36 → 14/36`)**:
+  - Added core semantic error codes `INVALID_SEQUENCE`, `VIABILITY_VIOLATION`, and `AMBIGUOUS_TARGET` in `src/geneforgelang/core/errors.py` (preserved unprefixed).
+  - Validated `experiment.params.sequence` against IUPAC DNA alphabet (`INVALID_SEQUENCE`), knockouts targeting `ESSENTIAL` genes declared in `context.invariants` (`VIABILITY_VIOLATION`), and un-disambiguated multi-copy repeat locus families (`AMBIGUOUS_TARGET`).
+  - Accepted v1.2.0 pathway gene lists, `analyze.tool` (with `params`), and `experiment.validates_hypothesis` without mandatory `type`.
+  - Removed the 5 newly passing cases from `tests/conformance_suite/known_failures.json` and added unit tests in `tests/unit/test_core_semantics_validation.py`.
+- **Interaction Trajectory Evidence Extension & RFC 003 Addendum (`I-INT-1`, `I-INT-2`)**:
+  - Extended `docs/rfc/003-multiscale-context-feedback-and-purpose-bound-evidence.md` so step-indexed `at` and `ContextState` explicitly cover `INTERACTS` trajectories at `ATOMIC`/`MOLECULAR`, adding invariants `I-INT-1` (non-collapsing dynamic equivalence) and `I-INT-2` (non-promotion of trajectory metadata).
+  - Proved `static_projection_not_injective` and `trajectory_metadata_no_score_promotion` in `formal/GFLFormal/MultiscaleRFC003.lean`.
+  - Added isolated, provider-neutral, metadata-only extension `src/geneforgelang/extensions/interaction_evidence/` (`ast_nodes.py`, `bridge.py`, `governance.json`), documentation (`docs/interaction_trajectory_extension.md`), and tests (`tests/extensions/test_interaction_evidence.py`).
 - **Lean 4 Mechanized Semantic Verification (`formal/`)**:
   - Added Mathlib-free Lean 4 (`v4.36.0`) formal verification package (`formal/lakefile.toml`, `formal/lean-toolchain`, `formal/README.md`).
   - Proved Epistemic Product Lattice laws and valid-state subspace closure under `meet` and `join` (`GFLFormal.EpistemicLattice`).

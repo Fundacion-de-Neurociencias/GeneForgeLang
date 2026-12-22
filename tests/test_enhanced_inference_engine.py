@@ -23,9 +23,10 @@ try:
 except ImportError:
     HAS_ENHANCED_ENGINE = False
 
-# Mock torch and transformers if not available
+# Check optional torch and transformers availability
 try:
-    pass
+    import torch  # noqa: F401
+    import transformers  # noqa: F401
 
     HAS_TORCH = True
 except ImportError:
@@ -177,13 +178,17 @@ class TestTransformersModel(unittest.TestCase):
         config = ModelConfig(model_name="distilbert-base-uncased", model_type="auto", device="cpu")
 
         # Don't actually load the model in tests
-        with patch("gfl.enhanced_inference_engine.AutoTokenizer") and patch("gfl.enhanced_inference_engine.AutoModel"):
+        with (
+            patch("geneforgelang.core.enhanced_inference_engine.AutoTokenizer"),
+            patch("geneforgelang.core.enhanced_inference_engine.AutoModel"),
+        ):
             model = TransformersModel(config)
 
             self.assertEqual(model.config.model_name, "distilbert-base-uncased")
             self.assertFalse(model.is_loaded())
 
 
+@unittest.skipUnless(HAS_TORCH, "PyTorch and transformers not available")
 class TestAdvancedModels(unittest.TestCase):
     """Test advanced model implementations."""
 
