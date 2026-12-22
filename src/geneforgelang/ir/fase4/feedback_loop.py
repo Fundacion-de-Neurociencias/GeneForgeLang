@@ -9,6 +9,7 @@ Provides:
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 from dataclasses import dataclass, field
@@ -168,13 +169,41 @@ class FeedbackStore:
         return suggestions
 
     def _similarity(self, a: str, b: str) -> float:
-        """Simple word overlap similarity."""
-        words_a = set(a.lower().split())
-        words_b = set(b.lower().split())
+        """Term-frequency cosine similarity between two queries.
+
+        Uses scipy's sparse cosine distance when scipy is installed; falls back
+        to a set-overlap ratio otherwise (both are real measurements, never
+        synthesized values).
+        """
+        words_a = a.lower().split()
+        words_b = b.lower().split()
         if not words_a or not words_b:
             return 0.0
-        intersection = words_a & words_b
-        return len(intersection) / max(len(words_a), len(words_b))
+
+        try:
+            from scipy.sparse import csr_matrix
+            from scipy.spatial.distance import cosine
+        except Exception:  # pragma: no cover - optional dependency
+            logger.debug("scipy unavailable; using set-overlap similarity fallback")
+            set_a, set_b = set(words_a), set(words_b)
+            return len(set_a & set_b) / max(len(set_a), len(set_b))
+
+        vocab = {token: idx for idx, token in enumerate(sorted(set(words_a) | set(words_b)))}
+
+        def _term_vector(words: list[str]):
+            cols = [vocab[t] for t in words]
+            data = [1.0] * len(cols)
+            rows = [0] * len(cols)
+            return csr_matrix((data, (rows, cols)), shape=(1, len(vocab)))
+
+        try:
+            distance = cosine(_term_vector(words_a), _term_vector(words_b))
+        except Exception as e:  # pragma: no cover - degenerate vectors
+            logger.debug(f"scipy cosine similarity failed ({e}); using set-overlap fallback")
+            set_a, set_b = set(words_a), set(words_b)
+            return len(set_a & set_b) / max(len(set_a), len(set_b))
+
+        return float(max(0.0, min(1.0, 1.0 - distance)))
 
     def get_best_practices(self) -> dict[str, list[str]]:
         """Extract best practices from successful retrievals."""
@@ -244,14 +273,85 @@ class AdaptiveRetriever:
         return result, feedback
 
     async def _execute_retrieval(self, query: str, query_type: str, **kwargs) -> Any:
-        """Execute the actual retrieval."""
-        # This would integrate with the actual retriever
-        # For now, placeholder
-        return None
+        """Execute the actual retrieval against the wrapped base retriever.
+
+        Supports async/sync callables and objects exposing a retrieval method
+        (``aretrieve``/``retrieve``/``search``/``query``/``run``/``__call__``).
+        Fails closed with ``RuntimeError`` when no usable retriever interface
+        exists instead of returning a fabricated result.
+        """
+        retriever = self.base
+        if retriever is None:
+            raise RuntimeError(
+                "AdaptiveRetriever requires a base retriever; got None. "
+                "Provide a callable or an object exposing retrieve/search/query."
+            )
+
+        method: Any = None
+        for name in ("aretrieve", "retrieve", "search", "query", "run", "__call__"):
+            candidate = getattr(retriever, name, None)
+            if callable(candidate):
+                method = candidate
+                break
+
+        if method is None:
+            raise RuntimeError(
+                f"Base retriever {type(retriever).__name__} exposes no callable retrieval "
+                "interface (expected aretrieve/retrieve/search/query/run/__call__)."
+            )
+
+        call_kwargs = dict(kwargs)
+        positional = True
+        try:
+            params = list(inspect.signature(method).parameters.values())
+            accepts_var_kwargs = any(
+                p.kind is inspect.Parameter.VAR_KEYWORD for p in params
+            )
+            if accepts_var_kwargs or any(p.name == "query_type" for p in params):
+                call_kwargs.setdefault("query_type", query_type)
+            if params and (
+                params[0].kind in (inspect.Parameter.KEYWORD_ONLY, inspect.Parameter.VAR_KEYWORD)
+                or (params[0].name != "query" and any(p.name == "query" for p in params))
+            ):
+                positional = False
+        except (TypeError, ValueError):
+            # Signature introspection unsupported (e.g. builtins): call positionally.
+            pass
+
+        if positional:
+            result = method(query, **call_kwargs)
+        else:
+            result = method(query=query, **call_kwargs)
+
+        if inspect.isawaitable(result):
+            result = await result
+
+        return result
 
     def _reformulate_query(self, query: str) -> str:
-        """Reformulate query based on learned patterns."""
-        # Simple reformulation: add common terms that worked
-        if "knockout" in query.lower():
-            return query + " viability"
-        return query
+        """Reformulate query based on learned patterns.
+
+        Appends terms that co-occur with high-confidence, successful retrievals
+        of similar queries. Returns the query unchanged when the feedback store
+        holds no supporting evidence.
+        """
+        records = getattr(self.feedback, "_feedback_cache", None) or []
+        if not records:
+            return query
+
+        query_tokens = set(query.lower().split())
+        learned_terms: list[str] = []
+
+        for record in records:
+            if not record.success or record.confidence_score <= 0.7:
+                continue
+            if self.feedback._similarity(record.query, query) <= 0.7:
+                continue
+            for term in record.query.lower().split():
+                if term not in query_tokens and term not in learned_terms:
+                    learned_terms.append(term)
+
+        if not learned_terms:
+            return query
+
+        return query + " " + " ".join(learned_terms[:3])
