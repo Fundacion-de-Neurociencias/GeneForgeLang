@@ -222,8 +222,13 @@ class VariantSimulationPlugin:
             for codon, amino_acid in genetic_code.items():
                 table[str(codon).upper()] = amino_acid
 
-        protein = []
         usable_length = len(dna_sequence) - (len(dna_sequence) % 3)
+        if usable_length == 0:
+            raise ValueError(
+                "Parameter 'dna_sequence' must contain at least one complete codon to translate."
+            )
+
+        protein = []
         for index in range(0, usable_length, 3):
             codon = dna_sequence[index:index + 3].upper()
             if codon in table:
