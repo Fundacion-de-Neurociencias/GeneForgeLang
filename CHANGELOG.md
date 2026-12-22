@@ -42,6 +42,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - These releases require Python 3.10 or newer, so the pins carry the marker `python_version >= '3.10'`. The core library still installs on Python 3.9; the `web`, `ml` and `dev` extras add these packages only on 3.10+
 
 ### Added
+- **Simulate & large-scale editing conformance support (`27/36 → 36/36`)**:
+  - Supported call-style predicates in YAML list items (e.g., `- expression_is(gene: "FXN", level: "normal")`) in `src/geneforgelang/core/parser.py`.
+  - Extended `_validate_simulate_block` to accept v1.3.0/v1.4.0 dict form (`action` + optional `query`) alongside legacy boolean form.
+  - Added `sequences` as a valid top-level block, allowed optional `description` in `hypothesis`, and allowed omitting `experiment.type` when `operation` is provided (`delete`, `insert`, `invert`).
+  - Emptied `tests/conformance_suite/known_failures.json` (36/36 pass) and added unit tests in `tests/unit/test_simulate_and_editing_validation.py`.
 - **Loci, Locityper haplotyping & spatial predicates conformance support (`14/36 → 27/36`)**:
   - Added `schema/locityper_types.yml` defining `BAM` and `LocusGenotypeResult`.
   - Registered `loci` as a main block and `import_schemas` as a valid top-level block in `src/geneforgelang/core/validator.py`, with `_validate_loci_block` checking coordinates (`start <= end`), `elements`, and `haplotype_panel`.

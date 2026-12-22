@@ -1,5 +1,7 @@
 import hashlib
+import json
 import logging
+import re
 from typing import Any, Optional
 
 import yaml
@@ -7,6 +9,22 @@ import yaml
 from geneforgelang.core.performance import cached, get_monitor
 
 logger = logging.getLogger(__name__)
+
+_CALL_PREDICATE_ITEM_RE = re.compile(r"^(\s*-\s+)([a-zA-Z_][a-zA-Z0-9_]*\([^()\n]*:[^()\n]*\))(\s*(?:#.*)?)$")
+
+
+def _quote_call_style_predicates(gfl_string: str) -> str:
+    """Quote YAML list items using call-style predicates (e.g. ``- expression_is(gene: "FXN")``)."""
+    lines = gfl_string.splitlines()
+    out: list[str] = []
+    for line in lines:
+        match = _CALL_PREDICATE_ITEM_RE.match(line)
+        if match:
+            prefix, expr, suffix = match.groups()
+            out.append(f"{prefix}{json.dumps(expr)}{suffix}")
+        else:
+            out.append(line)
+    return "\n".join(out) + ("\n" if gfl_string.endswith("\n") else "")
 
 
 @cached(cache_name="ast_parse", ttl=300.0, max_size=100)
@@ -36,7 +54,7 @@ def parse_gfl(gfl_string: str) -> Optional[dict[str, Any]]:
             if len(gfl_string) == 0:
                 raise ValueError("Empty document is not valid GFL")
 
-            data = yaml.safe_load(gfl_string)
+            data = yaml.safe_load(_quote_call_style_predicates(gfl_string))
 
             if data is None:
                 logger.warning("GFL parsing resulted in None (empty document?)")
