@@ -52,6 +52,11 @@ except ImportError:
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
+
+class DependencyMissingError(RuntimeError):
+    """Raised when an operation requires an optional dependency that is unavailable."""
+
+
 # Global state
 inference_engine = None
 web_stats = {
@@ -691,117 +696,137 @@ def create_interface() -> gr.Blocks:
 
                 # Batch processing handler
                 def process_batch_files(files, model_name):
-                    """Parse, validate and run inference on every uploaded GFL file.
-
-                    Every file is processed through the real GFL parser/validator and
-                    inference engine. If the GFL API or inference engine is unavailable
-                    the batch fails closed with an explicit error instead of producing
-                    synthetic results.
-                    """
-                    if not HAS_GFL_API:
-                        return "❌ GFL API not available: batch processing requires the GFL parser/inference engine"
-
-                    if not inference_engine:
-                        return "❌ Inference engine not initialized: cannot run batch analysis"
-
                     if not files:
-                        return "❌ No files uploaded"
+                        return "❌ No files uploaded for batch processing"
 
-                    file_objects = files if isinstance(files, (list, tuple)) else [files]
+                    if not HAS_GFL_API:
+                        raise DependencyMissingError(
+                            "Batch processing requires the GFL API (gfl.api), "
+                            "which could not be imported in this environment"
+                        )
 
-                    batch_start = time.time()
-                    result_parts = [
-                        "📦 **Batch Processing Results**",
-                        "=" * 50,
-                        f"🔧 Model: {model_name}",
-                        f"📄 Files received: {len(file_objects)}",
-                        "",
-                    ]
+                    if inference_engine is None:
+                        ok, msg = initialize_inference_engine()
+                        if not ok:
+                            return f"❌ Inference engine unavailable: {msg}"
 
-                    records = []
-                    succeeded = 0
-                    failed = 0
+                    entries = files if isinstance(files, (list, tuple)) else [files]
+                    results = []
+                    started = time.time()
 
-                    for file_obj in file_objects:
-                        path = getattr(file_obj, "name", None)
-                        if path is None and isinstance(file_obj, str):
-                            path = file_obj
+                    for entry in entries:
+                        path = getattr(entry, "name", entry)
+                        if isinstance(path, dict):
+                            path = path.get("name") or path.get("path")
                         if not path:
-                            failed += 1
-                            result_parts.append("• ❌ <unnamed upload>: no readable file path")
+                            results.append({"file": "unknown", "status": "error", "error": "No file path provided"})
                             continue
 
-                        name = os.path.basename(str(path))
+                        path = str(path)
+                        name = os.path.basename(path) or path
 
                         try:
-                            with open(path, "r", encoding="utf-8") as handle:
-                                content = handle.read()
+                            with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                                content = fh.read()
                         except OSError as exc:
-                            failed += 1
-                            result_parts.append(f"• ❌ {name}: unreadable ({exc})")
+                            logger.error(f"Could not read batch file {path}: {exc}")
+                            results.append({"file": name, "status": "unreadable", "error": str(exc)})
                             continue
 
-                        is_valid, validation_msg, ast = parse_and_validate_gfl(content)
-                        if not is_valid or ast is None:
-                            failed += 1
-                            result_parts.append(f"• ❌ {name}: validation failed — {validation_msg}")
+                        if not content.strip():
+                            results.append({"file": name, "status": "error", "error": "File is empty"})
                             continue
 
                         try:
-                            inference_start = time.time()
-                            result = infer_enhanced(ast, model_name=model_name, explain=True)
-                            inference_time = time.time() - inference_start
+                            ast = parse(content)
+                            validation = validate(ast, enhanced=True)
+
+                            if isinstance(validation, list):
+                                errors = [str(e) for e in validation]
+                                is_valid = len(errors) == 0
+                            else:
+                                errors = [str(e) for e in getattr(validation, "errors", [])]
+                                is_valid = bool(getattr(validation, "is_valid", not errors))
+
+                            if not is_valid:
+                                results.append(
+                                    {
+                                        "file": name,
+                                        "status": "invalid",
+                                        "errors": errors[:3] or ["validation failed"],
+                                    }
+                                )
+                                continue
+
+                            file_start = time.time()
+                            result = infer_enhanced(ast, model_name=model_name, explain=False)
+                            elapsed_ms = (time.time() - file_start) * 1000
+
+                            confidence = result.get("confidence", 0.0)
+                            try:
+                                confidence = float(confidence)
+                            except (TypeError, ValueError):
+                                confidence = 0.0
+
+                            results.append(
+                                {
+                                    "file": name,
+                                    "status": "ok",
+                                    "prediction": result.get("label", result.get("prediction", "Unknown")),
+                                    "confidence": confidence,
+                                    "model_used": result.get("model_used", model_name),
+                                    "time_ms": elapsed_ms,
+                                }
+                            )
+                            web_stats["analyses_run"] += 1
+
                         except Exception as exc:
-                            failed += 1
-                            logger.error(f"Batch inference error for {name}: {exc}")
-                            result_parts.append(f"• ❌ {name}: inference error ({exc})")
-                            continue
+                            logger.exception(f"Batch inference failed for {name}: {exc}")
+                            results.append({"file": name, "status": "error", "error": str(exc)})
 
-                        prediction = result.get("label", result.get("prediction", "Unknown"))
-                        confidence = result.get("confidence", 0.0)
-                        succeeded += 1
-                        result_parts.append(
-                            f"• ✅ {name}: {prediction} ({confidence:.1%}) in {inference_time * 1000:.1f}ms"
-                        )
-                        records.append(
-                            {
-                                "file": name,
-                                "valid": True,
-                                "model": model_name,
-                                "inference_time_ms": inference_time * 1000,
-                                "result": result,
-                            }
-                        )
+                    web_stats["workflows_executed"] += len(results)
 
-                    batch_time = time.time() - batch_start
-                    web_stats["analyses_run"] += succeeded
-                    web_stats["workflows_executed"] += succeeded
+                    succeeded = [r for r in results if r.get("status") == "ok"]
+                    failed = [r for r in results if r.get("status") != "ok"]
 
-                    confidences = [
-                        r["result"].get("confidence", 0.0)
-                        for r in records
-                        if isinstance(r["result"].get("confidence", None), (int, float))
+                    lines = [
+                        "📦 Batch Processing Results",
+                        "=" * 40,
+                        f"Files processed: {len(results)}",
+                        f"Succeeded: {len(succeeded)}",
+                        f"Failed: {len(failed)}",
+                        f"Model: {model_name}",
+                        f"Total time: {(time.time() - started) * 1000:.1f}ms",
                     ]
-                    avg_confidence = sum(confidences) / len(confidences) if confidences else 0.0
 
-                    result_parts.extend(
-                        [
-                            "",
-                            "📈 **Batch Summary**:",
-                            f"   Processed: {succeeded + failed}",
-                            f"   Succeeded: {succeeded}",
-                            f"   Failed: {failed}",
-                            f"   Average Confidence: {avg_confidence:.1%}",
-                            f"   Total Time: {batch_time * 1000:.1f}ms",
-                        ]
-                    )
+                    for record in results:
+                        status = record.get("status")
+                        if status == "ok":
+                            lines.append(
+                                f"✅ {record['file']}: {record['prediction']} "
+                                f"({record['confidence']:.1%}) [{record['time_ms']:.1f}ms]"
+                            )
+                        elif status == "invalid":
+                            lines.append(
+                                f"⚠️ {record['file']}: invalid workflow — {'; '.join(record.get('errors', []))}"
+                            )
+                        elif status == "unreadable":
+                            lines.append(f"❌ {record['file']}: could not read file — {record.get('error')}")
+                        else:
+                            lines.append(f"❌ {record['file']}: {record.get('error')}")
 
-                    if records:
-                        result_parts.extend(
-                            ["", "🧾 **Raw Results (JSON)**:", json.dumps(records, indent=2, default=str)]
+                    if succeeded:
+                        avg_confidence = sum(r["confidence"] for r in succeeded) / len(succeeded)
+                        lines.extend(
+                            [
+                                "",
+                                f"📈 Average confidence (successful files): {avg_confidence:.1%}",
+                            ]
                         )
 
-                    return "\\n".join(result_parts)
+                    lines.extend(["", "🧾 Raw results:", json.dumps({"results": results}, indent=2, default=str)])
+
+                    return "\n".join(lines)
 
                 process_batch_btn.click(
                     process_batch_files,
@@ -812,11 +837,10 @@ def create_interface() -> gr.Blocks:
     return interface
 
 
-def main():
-    """Launch the GeneForgeLang web interface."""
-    interface = create_interface()
-    interface.launch()
+def launch_interface(**kwargs) -> None:
+    """Create and launch the GeneForgeLang web interface."""
+    create_interface().launch(**kwargs)
 
 
 if __name__ == "__main__":
-    main()
+    launch_interface()
