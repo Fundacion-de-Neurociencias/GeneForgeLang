@@ -169,6 +169,8 @@ class VariantSimulationPlugin:
         """Translate using the repository genetic code, falling back to Biopython."""
         if not dna_sequence:
             raise ValueError("Parameter 'dna_sequence' must be a non-empty string to translate.")
+        if not isinstance(dna_sequence, str):
+            raise ValueError("Parameter 'dna_sequence' must be a string to translate.")
 
         genetic_code = self._genetic_code_table()
         if genetic_code:
@@ -364,6 +366,10 @@ class VariantSimulationPlugin:
         )
         payload = (summary or {}).get("result") or {}
         records = [payload[uid] for uid in uids if uid in payload]
+        if not records:
+            raise RuntimeError(
+                f"NCBI ClinVar returned no summary records for variant '{term}'."
+            )
         return {"clinvar_uids": uids, "records": records}
 
     def _gnomad_frequency(self, hgvs: str):
@@ -406,6 +412,8 @@ class VariantSimulationPlugin:
         try:
             with urllib.request.urlopen(request, timeout=self.HTTP_TIMEOUT) as response:
                 body = response.read().decode("utf-8")
+                if not body.strip():
+                    raise RuntimeError(f"Engine at {url} returned an empty response body.")
                 try:
                     return json.loads(body)
                 except json.JSONDecodeError as exc:
