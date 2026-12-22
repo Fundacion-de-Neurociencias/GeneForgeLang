@@ -42,6 +42,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - These releases require Python 3.10 or newer, so the pins carry the marker `python_version >= '3.10'`. The core library still installs on Python 3.9; the `web`, `ml` and `dev` extras add these packages only on 3.10+
 
 ### Added
+- **Real NumPy Gaussian Process `BayesianOptimizer` backend (`computed` provenance)**:
+  - Added `src/geneforgelang/plugins/builtin/gp_bayesian_optimizer.py` (`GaussianProcessBayesianOptimizer`) implementing an RBF-kernel Gaussian Process with Cholesky factorization and Expected Improvement (EI) / UCB acquisition over continuous and discrete search spaces, labelled `provenance.kind == "computed"`.
+  - Kept `example_implementations.BayesianOptimizer` unchanged and honestly labelled `"simulated"`.
+  - Added unit tests in `tests/unit/test_gp_bayesian_optimizer.py`.
 - **Simulate & large-scale editing conformance support (`27/36 → 36/36`)**:
   - Supported call-style predicates in YAML list items (e.g., `- expression_is(gene: "FXN", level: "normal")`) in `src/geneforgelang/core/parser.py`.
   - Extended `_validate_simulate_block` to accept v1.3.0/v1.4.0 dict form (`action` + optional `query`) alongside legacy boolean form.
