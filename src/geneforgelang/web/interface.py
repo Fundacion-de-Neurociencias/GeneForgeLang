@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import time
 from datetime import datetime
 
@@ -688,34 +689,119 @@ def create_interface() -> gr.Blocks:
                     with gr.Column():
                         batch_results = gr.Textbox(label="Batch Results", lines=15, interactive=False)
 
-                # Batch processing handler (placeholder)
+                # Batch processing handler
                 def process_batch_files(files, model_name):
+                    """Parse, validate and run inference on every uploaded GFL file.
+
+                    Every file is processed through the real GFL parser/validator and
+                    inference engine. If the GFL API or inference engine is unavailable
+                    the batch fails closed with an explicit error instead of producing
+                    synthetic results.
+                    """
+                    if not HAS_GFL_API:
+                        return "❌ GFL API not available: batch processing requires the GFL parser/inference engine"
+
+                    if not inference_engine:
+                        return "❌ Inference engine not initialized: cannot run batch analysis"
+
                     if not files:
                         return "❌ No files uploaded"
 
-                    results = [
-                        f"📦 **Batch Processing Results** (Model: {model_name})",
+                    file_objects = files if isinstance(files, (list, tuple)) else [files]
+
+                    batch_start = time.time()
+                    result_parts = [
+                        "📦 **Batch Processing Results**",
                         "=" * 50,
+                        f"🔧 Model: {model_name}",
+                        f"📄 Files received: {len(file_objects)}",
+                        "",
                     ]
 
-                    for i, file in enumerate(files, 1):
+                    records = []
+                    succeeded = 0
+                    failed = 0
+
+                    for file_obj in file_objects:
+                        path = getattr(file_obj, "name", None)
+                        if path is None and isinstance(file_obj, str):
+                            path = file_obj
+                        if not path:
+                            failed += 1
+                            result_parts.append("• ❌ <unnamed upload>: no readable file path")
+                            continue
+
+                        name = os.path.basename(str(path))
+
                         try:
-                            (file.read().decode("utf-8") if hasattr(file, "read") else str(file))
-                            filename = getattr(file, "name", f"file_{i}")
+                            with open(path, "r", encoding="utf-8") as handle:
+                                content = handle.read()
+                        except OSError as exc:
+                            failed += 1
+                            result_parts.append(f"• ❌ {name}: unreadable ({exc})")
+                            continue
 
-                            # Simulate processing
-                            results.append(f"\\n**{i}. {filename}**")
-                            results.append("   ✅ Processed successfully")
-                            results.append(f"   📊 Confidence: {85 + i}%")  # Mock result
+                        is_valid, validation_msg, ast = parse_and_validate_gfl(content)
+                        if not is_valid or ast is None:
+                            failed += 1
+                            result_parts.append(f"• ❌ {name}: validation failed — {validation_msg}")
+                            continue
 
-                        except Exception as e:
-                            results.append(f"\\n**{i}. Error processing file**")
-                            results.append(f"   ❌ Error: {str(e)}")
+                        try:
+                            inference_start = time.time()
+                            result = infer_enhanced(ast, model_name=model_name, explain=True)
+                            inference_time = time.time() - inference_start
+                        except Exception as exc:
+                            failed += 1
+                            logger.error(f"Batch inference error for {name}: {exc}")
+                            result_parts.append(f"• ❌ {name}: inference error ({exc})")
+                            continue
 
-                    results.append(f"\\n🏁 **Summary**: Processed {len(files)} files")
-                    web_stats["workflows_executed"] += len(files)
+                        prediction = result.get("label", result.get("prediction", "Unknown"))
+                        confidence = result.get("confidence", 0.0)
+                        succeeded += 1
+                        result_parts.append(
+                            f"• ✅ {name}: {prediction} ({confidence:.1%}) in {inference_time * 1000:.1f}ms"
+                        )
+                        records.append(
+                            {
+                                "file": name,
+                                "valid": True,
+                                "model": model_name,
+                                "inference_time_ms": inference_time * 1000,
+                                "result": result,
+                            }
+                        )
 
-                    return "\\n".join(results)
+                    batch_time = time.time() - batch_start
+                    web_stats["analyses_run"] += succeeded
+                    web_stats["workflows_executed"] += succeeded
+
+                    confidences = [
+                        r["result"].get("confidence", 0.0)
+                        for r in records
+                        if isinstance(r["result"].get("confidence", None), (int, float))
+                    ]
+                    avg_confidence = sum(confidences) / len(confidences) if confidences else 0.0
+
+                    result_parts.extend(
+                        [
+                            "",
+                            "📈 **Batch Summary**:",
+                            f"   Processed: {succeeded + failed}",
+                            f"   Succeeded: {succeeded}",
+                            f"   Failed: {failed}",
+                            f"   Average Confidence: {avg_confidence:.1%}",
+                            f"   Total Time: {batch_time * 1000:.1f}ms",
+                        ]
+                    )
+
+                    if records:
+                        result_parts.extend(
+                            ["", "🧾 **Raw Results (JSON)**:", json.dumps(records, indent=2, default=str)]
+                        )
+
+                    return "\\n".join(result_parts)
 
                 process_batch_btn.click(
                     process_batch_files,
@@ -723,58 +809,14 @@ def create_interface() -> gr.Blocks:
                     outputs=[batch_results],
                 )
 
-        # Footer
-        gr.Markdown(
-            """
-        ---
-
-        **GeneForgeLang Web Interface v1.0** |
-        🔗 [API Documentation](/docs) |
-        📚 [User Guide](https://github.com/geneforg/geneforg) |
-        🐛 [Report Issues](https://github.com/geneforg/geneforg/issues)
-
-        *Powered by Gradio, FastAPI, and the Enhanced GeneForgeLang Inference Engine*
-        """
-        )
-
     return interface
 
 
-def launch_web_interface(
-    server_name: str = "127.0.0.1",
-    server_port: int = 7860,
-    share: bool = False,
-    debug: bool = False,
-):
-    """Launch the web interface."""
-
-    logger.info("Initializing GeneForgeLang Web Interface...")
-
-    # Create interface
+def main():
+    """Launch the GeneForgeLang web interface."""
     interface = create_interface()
-
-    # Launch
-    logger.info(f"Launching web interface on {server_name}:{server_port}")
-
-    interface.launch(
-        server_name=server_name,
-        server_port=server_port,
-        share=share,
-        debug=debug,
-        show_error=True,
-        quiet=False,
-    )
+    interface.launch()
 
 
 if __name__ == "__main__":
-    import argparse
-
-    parser = argparse.ArgumentParser(description="GeneForgeLang Web Interface")
-    parser.add_argument("--host", default="127.0.0.1", help="Host to bind to")
-    parser.add_argument("--port", type=int, default=7860, help="Port to bind to")
-    parser.add_argument("--share", action="store_true", help="Create public share link")
-    parser.add_argument("--debug", action="store_true", help="Enable debug mode")
-
-    args = parser.parse_args()
-
-    launch_web_interface(server_name=args.host, server_port=args.port, share=args.share, debug=args.debug)
+    main()
