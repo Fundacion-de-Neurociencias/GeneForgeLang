@@ -10,6 +10,10 @@ import urllib.request
 logger = logging.getLogger(__name__)
 
 
+class DependencyMissingError(RuntimeError):
+    """Raised when a required (possibly optional) engine/dependency is unavailable."""
+
+
 class VariantSimulationPlugin:
     """Variant simulation / annotation plugin.
 
@@ -69,8 +73,9 @@ class VariantSimulationPlugin:
                 raise ValueError("Parameter 'dna_sequence' is required for translate_dna.")
 
             # Usar el código genético definido en el módulo cargado
-            genetic_code = self.simulate_variant_effect_module.define_genetic_code
-            result = self.simulate_variant_effect_module.translate_dna(dna_sequence, genetic_code)
+            genetic_code = self._require_module_attribute("define_genetic_code")
+            translate = self._require_module_function("translate_dna")
+            result = translate(dna_sequence, genetic_code)
             logger.info(f"Translated DNA: {dna_sequence} to Amino Acids: {result}")
             return result
 
@@ -84,9 +89,8 @@ class VariantSimulationPlugin:
                     "Parameters 'dna_sequence', 'position', and 'new_base' are required for introduce_point_mutation."
                 )
 
-            mutated_sequence = self.simulate_variant_effect_module.introduce_point_mutation(
-                dna_sequence, position, new_base
-            )
+            introduce = self._require_module_function("introduce_point_mutation")
+            mutated_sequence = introduce(dna_sequence, position, new_base)
             logger.info(f"Original DNA: {dna_sequence}, Mutated DNA: {mutated_sequence}")
             return mutated_sequence
 
@@ -120,9 +124,8 @@ class VariantSimulationPlugin:
                 "for simulate_variant_effect."
             )
 
-        mutated_sequence = self.simulate_variant_effect_module.introduce_point_mutation(
-            dna_sequence, position, new_base
-        )
+        introduce = self._require_module_function("introduce_point_mutation")
+        mutated_sequence = introduce(dna_sequence, position, new_base)
 
         reference_protein = self._translate(dna_sequence)
         mutated_protein = self._translate(mutated_sequence)
@@ -185,12 +188,30 @@ class VariantSimulationPlugin:
             return genetic_code
         return None
 
+    def _require_module_function(self, name: str):
+        """Fail closed when the loaded module does not expose a callable."""
+        function = getattr(self.simulate_variant_effect_module, name, None)
+        if not callable(function):
+            raise DependencyMissingError(
+                f"The loaded simulate_variant_effect module does not expose a callable "
+                f"'{name}'; sequence simulation cannot proceed without it."
+            )
+        return function
+
+    def _require_module_attribute(self, name: str):
+        attribute = getattr(self.simulate_variant_effect_module, name, None)
+        if attribute is None:
+            raise DependencyMissingError(
+                f"The loaded simulate_variant_effect module does not expose '{name}'."
+            )
+        return attribute
+
     @staticmethod
     def _require_biopython():
         try:
             from Bio import Seq
         except ImportError as exc:  # pragma: no cover - depends on environment
-            raise RuntimeError(
+            raise DependencyMissingError(
                 "Biopython ('Bio') is required to translate sequences when the loaded "
                 "simulate_variant_effect module does not expose a genetic code table. "
                 "Install it with `pip install biopython`."
