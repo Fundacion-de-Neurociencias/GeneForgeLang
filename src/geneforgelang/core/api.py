@@ -224,7 +224,7 @@ def infer(
         Legacy inference:
         >>> from gfl.models.dummy import DummyGeneModel
         >>> model = DummyGeneModel()
-        >>> ast = parse('experiment:\n  tool: CRISPR_cas9\n  type: gene_editing')
+        >>> ast = parse('experiment:\\n  tool: CRISPR_cas9\\n  type: gene_editing')
         >>> result = infer(model, ast)
         >>> print(f"Prediction: {result['label']} (confidence: {result['confidence']})")
         Prediction: edited (confidence: 0.85)
@@ -343,7 +343,7 @@ def infer_enhanced(ast: dict[str, Any], model_name: str = "heuristic", explain: 
         Dictionary with enhanced inference results
 
     Example:
-        >>> ast = parse('experiment:\n  tool: CRISPR_cas9')
+        >>> ast = parse('experiment:\\n  tool: CRISPR_cas9')
         >>> result = infer_enhanced(ast, "genomic_classification")
         >>> print(result['explanation'])
     """
@@ -384,7 +384,7 @@ def compare_inference_models(ast: dict[str, Any], model_names: list[str] | None 
         Dictionary with comparison results for each model
 
     Example:
-        >>> ast = parse('experiment:\n  tool: CRISPR_cas9')
+        >>> ast = parse('experiment:\\n  tool: CRISPR_cas9')
         >>> results = compare_inference_models(ast)
         >>> for model, result in results['comparisons'].items():
         ...     print(f"{model}: {result['prediction']} ({result['confidence']:.2%})")
@@ -648,13 +648,10 @@ def compute_contact_map(coords: Any, threshold: float = 8.0) -> Any:
         threshold: Distance threshold in Angstroms (default: 8.0).
 
     Returns:
-        Binary contact map of shape [N, N] where 1 indicates a contact
-        (distance <= threshold) and 0 indicates no contact. The diagonal
-        is zeroed out to exclude self-contacts.
+        Binary contact map of shape [N, N] where entry (i, j) is 1 if the
+        pairwise distance between residues i and j is <= threshold, else 0.
     """
     import numpy as np
 
-    dist_matrix = compute_pairwise_distances(coords)
-    contact_map = (dist_matrix <= threshold).astype(np.int32)
-    np.fill_diagonal(contact_map, 0)
-    return contact_map
+    distances = compute_pairwise_distances(coords)
+    return (distances <= threshold).astype(np.uint8)
