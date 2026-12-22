@@ -8,6 +8,7 @@ or ambiguity in meets and joins.
 """
 
 import itertools
+from collections import deque
 
 from geneforgelang.semantic.lattice import (
     ContradictionLoad,
@@ -24,6 +25,7 @@ class SemanticStateSpaceAudit:
         self.all_states = self._generate_full_product()
         self.illegal_states = self._identify_illegal_states()
         self.valid_states = self.all_states - self.illegal_states
+        self._degradation_graph = None
 
     def _generate_full_product(self) -> set[EpistemicState]:
         """Generates the Cartesian product of all epistemic dimensions."""
@@ -59,14 +61,122 @@ class SemanticStateSpaceAudit:
 
         return illegal
 
+    # ------------------------------------------------------------------
+    # Transition graph construction
+    # ------------------------------------------------------------------
+    def _build_degradation_graph(self) -> dict[EpistemicState, set[EpistemicState]]:
+        """
+        Materialises the directed transition graph induced by the lattice
+        degradation operator (meet).
+
+        An edge ``s -> t`` exists iff ``t == s.meet(o)`` for some valid state
+        ``o`` (including the null state, which models targeted degradation /
+        evidence withdrawal). Edges that would leave the pruned (illegal)
+        subspace are dropped, since the algebra collapses them externally.
+        """
+        if self._degradation_graph is None:
+            null_state = EpistemicState.get_null_state()
+            null_is_valid = null_state in self.valid_states
+            graph: dict[EpistemicState, set[EpistemicState]] = {s: set() for s in self.valid_states}
+            for source in self.valid_states:
+                targets = graph[source]
+                if null_is_valid:
+                    targets.add(null_state)
+                for other in self.valid_states:
+                    degraded = source.meet(other)
+                    if degraded in self.valid_states:
+                        targets.add(degraded)
+            self._degradation_graph = graph
+        return self._degradation_graph
+
+    def _boundary_states(self) -> set[EpistemicState]:
+        """
+        Boundary (seed) states are the maximal elements of the valid subspace:
+        states that are not the meet-image of any other valid state. These are
+        precisely the states that can only be entered through an exogenous
+        join / external evidence injection.
+        """
+        graph = self._build_degradation_graph()
+        has_predecessor = set()
+        for targets in graph.values():
+            for target in targets:
+                has_predecessor.add(target)
+        return {state for state in self.valid_states if state not in has_predecessor}
+
+    def _strongly_connected_components(
+        self, graph: dict[EpistemicState, set[EpistemicState]]
+    ) -> list[list[EpistemicState]]:
+        """Iterative Tarjan SCC decomposition (recursion-free for large spaces)."""
+        index_counter = 0
+        index: dict[EpistemicState, int] = {}
+        lowlink: dict[EpistemicState, int] = {}
+        on_stack: set[EpistemicState] = set()
+        stack: list[EpistemicState] = []
+        components: list[list[EpistemicState]] = []
+
+        for start in graph:
+            if start in index:
+                continue
+            index[start] = lowlink[start] = index_counter
+            index_counter += 1
+            stack.append(start)
+            on_stack.add(start)
+            work: list[tuple[EpistemicState, iterator]] = [(start, iter(graph[start]))]
+
+            while work:
+                node, successors = work[-1]
+                descended = False
+                for successor in successors:
+                    if successor not in index:
+                        index[successor] = lowlink[successor] = index_counter
+                        index_counter += 1
+                        stack.append(successor)
+                        on_stack.add(successor)
+                        work.append((successor, iter(graph[successor])))
+                        descended = True
+                        break
+                    if successor in on_stack:
+                        lowlink[node] = min(lowlink[node], index[successor])
+                if descended:
+                    continue
+
+                work.pop()
+                if work:
+                    parent = work[-1][0]
+                    lowlink[parent] = min(lowlink[parent], lowlink[node])
+                if lowlink[node] == index[node]:
+                    component: list[EpistemicState] = []
+                    while True:
+                        member = stack.pop()
+                        on_stack.discard(member)
+                        component.append(member)
+                        if member == node:
+                            break
+                    components.append(component)
+
+        return components
+
+    # ------------------------------------------------------------------
+    # Audits
+    # ------------------------------------------------------------------
     def enumerate_reachable_states(self) -> set[EpistemicState]:
         """
-        Simulates all valid semantic transitions (meets, joins, and targeted degradations)
-        starting from the boundary states to identify the reachable subset.
-        For simplicity in this static analyzer, we assume all valid non-illegal states
-        can theoretically be reached via external compounding unless structurally blocked.
+        Performs an exhaustive breadth-first traversal of the degradation
+        transition graph starting from every boundary (maximal) state, so the
+        reachable subset is derived from the actual meet operator rather than
+        assumed to be the whole valid subspace.
         """
-        return self.valid_states  # Placeholder for full BFS over state transitions
+        graph = self._build_degradation_graph()
+        seeds = self._boundary_states()
+        reachable = set(seeds)
+        queue = deque(seeds)
+        while queue:
+            node = queue.popleft()
+            for successor in graph.get(node, ()):
+                if successor not in reachable:
+                    reachable.add(successor)
+                    queue.append(successor)
+        return reachable
 
     def detect_dead_regions(self) -> set[EpistemicState]:
         """
@@ -80,10 +190,17 @@ class SemanticStateSpaceAudit:
         """
         Detects Strongly Connected Components (SCCs) that allow spontaneous
         resurrection of epistemic states without external evidence injection.
+
+        Degradation (meet) is expected to be monotonically decreasing, so any
+        non-trivial SCC in the transition graph is a genuine algebraic defect.
         """
-        # Since state degradation operations (meets) are monotonically decreasing,
-        # there should be no cycles. This method would trace the transition graph.
-        return []
+        graph = self._build_degradation_graph()
+        illegal_cycles: list[list[EpistemicState]] = []
+        for component in self._strongly_connected_components(graph):
+            if len(component) > 1:
+                illegal_cycles.append(sorted(component, key=repr))
+        illegal_cycles.sort(key=lambda cycle: (len(cycle), repr(cycle[0])))
+        return illegal_cycles
 
     def verify_monotonicity(self) -> bool:
         """
