@@ -405,6 +405,10 @@ class VariantSimulationPlugin:
             "Accept": "application/json",
             "User-Agent": "geneforgelang-variant-simulation",
         }
+        api_key = os.environ.get("NCBI_API_KEY")
+        if api_key and "eutils.ncbi.nlm.nih.gov" in url:
+            headers["api_key"] = api_key
+
         data = None
         if form is not None:
             data = urllib.parse.urlencode(form).encode("utf-8")
