@@ -204,7 +204,7 @@ class EnhancedSemanticValidator:
             error.add_context("available_blocks", list(main_blocks))
 
         # Check for unknown top-level keys
-        valid_top_level = main_blocks | {"metadata", "imports", "import_schemas", "exports", "output"}
+        valid_top_level = main_blocks | {"metadata", "imports", "import_schemas", "exports", "output", "sequences"}
         unknown_keys = set(ast.keys()) - valid_top_level
 
         for key in unknown_keys:
@@ -668,12 +668,16 @@ class EnhancedSemanticValidator:
                 ErrorCodes.SEMANTIC_MISSING_REQUIRED_FIELD,
             ).add_fix("Add 'id: <hypothesis_id>' to hypothesis")
 
-        if "description" not in hypothesis_block:
+        if_clauses = hypothesis_block.get("if")
+        has_apply_edit = isinstance(if_clauses, list) and any(
+            isinstance(item, dict) and "apply_edit" in item for item in if_clauses
+        )
+        if "description" not in hypothesis_block and not has_apply_edit:
             self.result.add_error(
                 "Hypothesis missing required 'description' field",
                 ErrorCodes.SEMANTIC_MISSING_REQUIRED_FIELD,
             ).add_fix("Add 'description: <hypothesis_description>' to hypothesis")
-        elif not isinstance(hypothesis_block["description"], str):
+        elif "description" in hypothesis_block and not isinstance(hypothesis_block["description"], str):
             self.result.add_error(
                 "Hypothesis 'description' field must be a string",
                 ErrorCodes.SEMANTIC_INVALID_FIELD_TYPE,
@@ -3701,8 +3705,10 @@ class EnhancedSemanticValidator:
             ).add_fix("Format the experiment block as a YAML dictionary")
             return
 
-        # Required fields ('type' may be omitted when 'validates_hypothesis' is provided per v1.2.0)
-        required_fields = ["tool"] if "validates_hypothesis" in experiment else ["tool", "type"]
+        # Required fields ('type' may be omitted when 'validates_hypothesis' or 'operation' is provided)
+        required_fields = (
+            ["tool"] if ("validates_hypothesis" in experiment or "operation" in experiment) else ["tool", "type"]
+        )
         for field in required_fields:
             if field not in experiment:
                 error = self.result.add_error(
@@ -5011,13 +5017,36 @@ class EnhancedSemanticValidator:
                     error.add_fix("Use valid identifier like ${valid_param_name}")
 
     def _validate_simulate_block(self, simulate: Any) -> None:
-        """Validate simulate block."""
-        if not isinstance(simulate, bool):
-            error = self.result.add_error(
-                f"Simulate must be a boolean, got {type(simulate).__name__}",
-                ErrorCodes.TYPE_INVALID_TYPE,
-            )
-            error.add_fix("Use 'true' or 'false' for the simulate value")
+        """Validate simulate block (legacy boolean or v1.3.0 / v1.4.0 mapping)."""
+        if isinstance(simulate, bool):
+            return
+        if isinstance(simulate, dict):
+            if "action" not in simulate:
+                self.result.add_error(
+                    "Missing required field 'action' in simulate block",
+                    ErrorCodes.SEMANTIC_MISSING_REQUIRED_FIELD,
+                ).add_fix("Add 'action: {...}' to the simulate block")
+            elif simulate["action"] is not None and not isinstance(simulate["action"], dict):
+                self.result.add_error(
+                    f"Simulate 'action' must be a dictionary or null, got {type(simulate['action']).__name__}",
+                    ErrorCodes.TYPE_INVALID_TYPE,
+                )
+            if "query" not in simulate:
+                self.result.add_error(
+                    "Missing required field 'query' in simulate block",
+                    ErrorCodes.SEMANTIC_MISSING_REQUIRED_FIELD,
+                ).add_fix("Add 'query: [...]' to the simulate block")
+            elif not isinstance(simulate["query"], list):
+                self.result.add_error(
+                    f"Simulate 'query' must be a list, got {type(simulate['query']).__name__}",
+                    ErrorCodes.TYPE_INVALID_TYPE,
+                )
+            return
+        error = self.result.add_error(
+            f"Simulate must be a boolean or dictionary, got {type(simulate).__name__}",
+            ErrorCodes.TYPE_INVALID_TYPE,
+        )
+        error.add_fix("Use 'true'/'false' or a simulate mapping with 'action' and optional 'query'")
 
     def _validate_branch_block(self, branch: Any) -> None:
         """Validate branch block."""
