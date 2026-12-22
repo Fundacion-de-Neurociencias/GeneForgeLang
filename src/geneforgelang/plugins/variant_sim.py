@@ -1,12 +1,40 @@
 import importlib.util
+import json
 import logging
 import os
 import sys
+import urllib.error
+import urllib.parse
+import urllib.request
 
 logger = logging.getLogger(__name__)
 
 
 class VariantSimulationPlugin:
+    """Variant simulation / annotation plugin.
+
+    Sequence level operations (genetic code, point mutations, translation) are
+    delegated to the repository's ``simulate_variant_effect`` module.  Clinical
+    and population level annotation is delegated to public REST engines
+    (Ensembl VEP, NCBI ClinVar E-utilities, gnomAD GraphQL).  When an engine is
+    unavailable the plugin fails closed with an explicit ``RuntimeError``
+    instead of returning placeholder values.
+    """
+
+    ENSEMBL_VEP_URL = "https://rest.ensembl.org/vep/human/hgvs/{hgvs}"
+    NCBI_ESEARCH_URL = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi"
+    NCBI_ESUMMARY_URL = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi"
+    GNOMAD_GRAPHQL_URL = "https://gnomad.broadinstitute.org/api"
+    HTTP_TIMEOUT = 30
+
+    SUPPORTED_METHODS = (
+        "translate_dna",
+        "introduce_point_mutation",
+        "simulate_variant_effect",
+        "annotate_variant",
+        "variant_frequency",
+    )
+
     def __init__(self):
         # Cargar el módulo simulate_variant_effect.py dinámicamente
         self.simulate_variant_effect_module = self._load_module()
@@ -62,5 +90,246 @@ class VariantSimulationPlugin:
             logger.info(f"Original DNA: {dna_sequence}, Mutated DNA: {mutated_sequence}")
             return mutated_sequence
 
+        elif method_name == "simulate_variant_effect":
+            return self._simulate_variant_effect(params)
+
+        elif method_name == "annotate_variant":
+            return self._annotate_variant(params, symbol_table)
+
+        elif method_name == "variant_frequency":
+            return self._variant_frequency(params)
+
         else:
-            raise NotImplementedError(f"VariantSimulation method '{method_name}' not implemented.")
+            raise ValueError(
+                f"VariantSimulation method '{method_name}' is not supported. "
+                f"Supported methods: {', '.join(self.SUPPORTED_METHODS)}."
+            )
+
+    # ------------------------------------------------------------------
+    # Sequence level simulation
+    # ------------------------------------------------------------------
+    def _simulate_variant_effect(self, params: dict):
+        """Introduce a point mutation and derive its real coding consequence."""
+        dna_sequence = params.get("dna_sequence")
+        position = params.get("position")
+        new_base = params.get("new_base")
+
+        if dna_sequence is None or position is None or new_base is None:
+            raise ValueError(
+                "Parameters 'dna_sequence', 'position', and 'new_base' are required "
+                "for simulate_variant_effect."
+            )
+
+        mutated_sequence = self.simulate_variant_effect_module.introduce_point_mutation(
+            dna_sequence, position, new_base
+        )
+
+        reference_protein = self._translate(dna_sequence)
+        mutated_protein = self._translate(mutated_sequence)
+        effect = self._classify_effect(dna_sequence, mutated_sequence, reference_protein, mutated_protein)
+
+        result = {
+            "reference_dna": dna_sequence,
+            "mutated_dna": mutated_sequence,
+            "position": position,
+            "new_base": new_base,
+            "reference_protein": reference_protein,
+            "mutated_protein": mutated_protein,
+            "effect": effect,
+        }
+
+        if params.get("annotate", False):
+            hgvs = params.get("hgvs")
+            if not hgvs:
+                raise ValueError(
+                    "Parameter 'hgvs' is required when 'annotate' is enabled for "
+                    "simulate_variant_effect."
+                )
+            result["annotation"] = self._annotate_variant(params, params.get("symbol_table") or {})
+
+        logger.info(f"Simulated variant effect: {effect} ({dna_sequence} -> {mutated_sequence})")
+        return result
+
+    def _translate(self, dna_sequence: str) -> str:
+        """Translate using the repository genetic code, falling back to Biopython."""
+        genetic_code = self._genetic_code_table()
+        if genetic_code:
+            protein = []
+            usable_length = len(dna_sequence) - (len(dna_sequence) % 3)
+            for index in range(0, usable_length, 3):
+                codon = dna_sequence[index:index + 3].upper()
+                if codon in genetic_code:
+                    protein.append(str(genetic_code[codon]))
+                elif codon.lower() in genetic_code:
+                    protein.append(str(genetic_code[codon.lower()]))
+                else:
+                    protein.append("?")
+            return "".join(protein)
+
+        bio = self._require_biopython()
+        return str(bio.Seq(dna_sequence).translate())
+
+    def _genetic_code_table(self):
+        """Resolve the genetic code exposed by the loaded module (dict or callable)."""
+        genetic_code = getattr(self.simulate_variant_effect_module, "define_genetic_code", None)
+        if callable(genetic_code):
+            try:
+                genetic_code = genetic_code()
+            except TypeError:
+                logger.warning(
+                    "define_genetic_code could not be called without arguments; "
+                    "falling back to Biopython translation."
+                )
+                return None
+        if isinstance(genetic_code, dict) and genetic_code:
+            return genetic_code
+        return None
+
+    @staticmethod
+    def _require_biopython():
+        try:
+            from Bio import Seq
+        except ImportError as exc:  # pragma: no cover - depends on environment
+            raise RuntimeError(
+                "Biopython ('Bio') is required to translate sequences when the loaded "
+                "simulate_variant_effect module does not expose a genetic code table. "
+                "Install it with `pip install biopython`."
+            ) from exc
+        return Seq
+
+    @staticmethod
+    def _classify_effect(reference_dna, mutated_dna, reference_protein, mutated_protein) -> str:
+        if len(reference_dna) != len(mutated_dna):
+            return "frameshift" if len(mutated_dna) % 3 else "in_frame_indel"
+
+        nucleotide_changes = [
+            index
+            for index, (ref_base, alt_base) in enumerate(zip(reference_dna, mutated_dna))
+            if ref_base != alt_base
+        ]
+        if not nucleotide_changes:
+            return "reference"
+        if reference_protein == mutated_protein:
+            return "synonymous"
+        for ref_aa, alt_aa in zip(reference_protein, mutated_protein):
+            if alt_aa == "*" and ref_aa != "*":
+                return "nonsense"
+        return "missense"
+
+    # ------------------------------------------------------------------
+    # External annotation engines
+    # ------------------------------------------------------------------
+    def _annotate_variant(self, params: dict, symbol_table: dict):
+        hgvs = params.get("hgvs") or params.get("variant")
+        if not hgvs:
+            raise ValueError("Parameter 'hgvs' (or 'variant') is required for annotate_variant.")
+
+        vep_record = self._ensembl_vep(hgvs)
+
+        consequence_terms = []
+        for transcript in vep_record.get("transcript_consequences") or []:
+            for term in transcript.get("consequence_terms") or []:
+                if term not in consequence_terms:
+                    consequence_terms.append(term)
+
+        result = {
+            "input": hgvs,
+            "id": vep_record.get("id"),
+            "most_severe_consequence": vep_record.get("most_severe_consequence"),
+            "consequence_terms": consequence_terms,
+            "colocated_variants": vep_record.get("colocated_variants") or [],
+        }
+
+        gene = params.get("gene")
+        if gene and symbol_table:
+            result["symbol_table_entry"] = symbol_table.get(gene)
+
+        if params.get("clinvar", False):
+            result["clinvar"] = self._clinvar_records(hgvs)
+        if params.get("gnomad", False):
+            result["gnomad"] = self._gnomad_frequency(hgvs)
+
+        return result
+
+    def _variant_frequency(self, params: dict):
+        hgvs = params.get("hgvs") or params.get("variant")
+        if not hgvs:
+            raise ValueError("Parameter 'hgvs' (or 'variant') is required for variant_frequency.")
+        return self._gnomad_frequency(hgvs)
+
+    def _ensembl_vep(self, hgvs: str):
+        url = self.ENSEMBL_VEP_URL.format(hgvs=urllib.parse.quote(hgvs, safe=""))
+        results = self._http_json(url)
+        if not results:
+            raise RuntimeError(f"Ensembl VEP returned no annotation for variant '{hgvs}'.")
+        return results[0]
+
+    def _clinvar_records(self, term: str):
+        search = self._http_json(
+            self.NCBI_ESEARCH_URL,
+            form={"db": "clinvar", "term": term, "retmode": "json", "retmax": 5},
+        )
+        uids = ((search or {}).get("esearchresult") or {}).get("idlist") or []
+        if not uids:
+            return {"clinvar_uids": [], "records": []}
+
+        summary = self._http_json(
+            self.NCBI_ESUMMARY_URL,
+            form={"db": "clinvar", "id": ",".join(uids), "retmode": "json"},
+        )
+        payload = (summary or {}).get("result") or {}
+        records = [payload[uid] for uid in uids if uid in payload]
+        return {"clinvar_uids": uids, "records": records}
+
+    def _gnomad_frequency(self, hgvs: str):
+        query = """
+        query VariantFrequency($hgvs: String!) {
+          variant(hgvs: $hgvs) {
+            variantId
+            genome { af an ac }
+            exome { af an ac }
+          }
+        }
+        """
+        payload = self._http_json(
+            self.GNOMAD_GRAPHQL_URL,
+            json_payload={"query": query, "variables": {"hgvs": hgvs}},
+        )
+        errors = (payload or {}).get("errors")
+        if errors:
+            raise RuntimeError(f"gnomAD API reported errors for variant '{hgvs}': {errors}")
+
+        variant = ((payload or {}).get("data") or {}).get("variant")
+        if variant is None:
+            raise RuntimeError(f"gnomAD has no record for variant '{hgvs}'.")
+        return variant
+
+    def _http_json(self, url: str, form: dict = None, json_payload: dict = None):
+        headers = {
+            "Accept": "application/json",
+            "User-Agent": "geneforgelang-variant-simulation",
+        }
+        data = None
+        if form is not None:
+            data = urllib.parse.urlencode(form).encode("utf-8")
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
+        elif json_payload is not None:
+            data = json.dumps(json_payload).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+
+        request = urllib.request.Request(url, data=data, headers=headers)
+        try:
+            with urllib.request.urlopen(request, timeout=self.HTTP_TIMEOUT) as response:
+                return json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                detail = exc.read().decode("utf-8", "replace")[:200]
+            except Exception:  # pragma: no cover - defensive
+                pass
+            raise RuntimeError(f"HTTP {exc.code} returned by {url}: {detail}") from exc
+        except urllib.error.URLError as exc:
+            raise RuntimeError(
+                f"Could not reach {url} ({exc.reason}). Network access to the annotation "
+                "engine is required; no fallback values are produced."
+            ) from exc
