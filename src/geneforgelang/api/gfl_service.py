@@ -9,8 +9,10 @@ execution and Bio-Skills — to any conformant downstream runtime or client.
 import json
 import logging
 import os
+import re
+import time
 from importlib.metadata import entry_points
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 import yaml
 from fastapi import FastAPI, HTTPException
@@ -27,6 +29,10 @@ app = FastAPI(
     description="API for parsing, validating, and processing GeneForgeLang code",
     version="1.0.0",
 )
+
+
+class DependencyMissingError(RuntimeError):
+    """Raised when a workflow step requires an engine/runtime that is not available."""
 
 
 class ParseRequest(BaseModel):
@@ -90,6 +96,414 @@ class SkillExecuteResponse(BaseModel):
     reproducibility_package: Optional[dict[str, Any]] = None
 
 
+# ---------------------------------------------------------------------------
+# AST inspection helpers (shared by /validate, /infer and /execute)
+# ---------------------------------------------------------------------------
+
+_MAX_AST_DEPTH = 64
+
+#: Keys that unambiguously name a plugin or a Bio-Skill inside an AST node.
+_REFERENCE_KEYS: tuple[str, ...] = ("plugin", "plugins", "skill", "skills")
+
+#: Keys accepted when collecting executable workflow steps.
+_STEP_KEYS: tuple[str, ...] = ("plugin", "plugins", "skill", "skills", "uses", "use")
+
+#: Entry-point methods probed, in order, when invoking a resolved plugin.
+_PLUGIN_ENTRYPOINTS: tuple[str, ...] = ("execute", "process", "process_data", "run")
+
+#: File extensions recognised as external data references during inference.
+_DATA_EXTENSIONS = frozenset(
+    {
+        ".fasta", ".fa", ".fna", ".ffn", ".faa", ".fastq", ".fq",
+        ".vcf", ".bcf", ".bam", ".cram", ".sam",
+        ".bed", ".gff", ".gtf", ".gfa",
+        ".csv", ".tsv", ".json", ".jsonl", ".yaml", ".yml", ".xml",
+        ".pdb", ".cif", ".mmtf",
+        ".h5", ".h5ad", ".rds", ".rda", ".npz", ".npy", ".parquet",
+        ".txt", ".gz", ".bgz", ".tbi", ".idx",
+    }
+)
+
+_TEMPLATE_PATTERN = re.compile(
+    r"\$\{([A-Za-z_][A-Za-z0-9_.]*)\}|\{\{\s*([A-Za-z_][A-Za-z0-9_.]*)\s*\}\}"
+)
+
+
+def _iter_ast_nodes(node: Any, path: str = "$", depth: int = 0, ancestors: tuple[int, ...] = ()) -> Iterator[tuple[str, Any]]:
+    """Yield ``(path, node)`` pairs for every node of the AST.
+
+    Guards against runaway recursion depth and against cyclic object graphs.
+    """
+    if depth > _MAX_AST_DEPTH:
+        raise ValueError(f"AST nesting exceeds the maximum depth of {_MAX_AST_DEPTH} at {path}")
+    yield path, node
+    if id(node) in ancestors:
+        return
+    child_ancestors = ancestors + (id(node),)
+    if isinstance(node, dict):
+        for key, value in node.items():
+            label = key if isinstance(key, str) else f"<{type(key).__name__}>"
+            yield from _iter_ast_nodes(value, f"{path}.{label}", depth + 1, child_ancestors)
+    elif isinstance(node, (list, tuple)):
+        for index, item in enumerate(node):
+            yield from _iter_ast_nodes(item, f"{path}[{index}]", depth + 1, child_ancestors)
+
+
+def _json_safe(value: Any) -> Any:
+    """Coerce an arbitrary plugin/skill return value into a JSON-serialisable form."""
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, dict):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [_json_safe(v) for v in value]
+    return str(value)
+
+
+def _plugin_registry_mapping() -> dict[str, Any]:
+    registry = getattr(plugin_registry, "_plugins", None)
+    return dict(registry) if isinstance(registry, dict) else {}
+
+
+def _entry_point_plugins() -> dict[str, Any]:
+    """Load plugins advertised through the ``gfl.plugins`` entry-point group."""
+    plugins: dict[str, Any] = {}
+    try:
+        eps = entry_points(group="gfl.plugins")  # type: ignore[call-arg]
+    except TypeError:  # pragma: no cover - older importlib.metadata
+        try:
+            eps = entry_points().get("gfl.plugins", [])  # type: ignore[attr-defined]
+        except Exception:
+            return plugins
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.warning("Could not enumerate 'gfl.plugins' entry points: %s", exc)
+        return plugins
+
+    for ep in eps:
+        try:
+            plugins[ep.name] = ep.load()  # type: ignore[attr-defined]
+        except Exception as exc:
+            logger.warning("Entry-point plugin '%s' could not be loaded: %s", ep.name, exc)
+    return plugins
+
+
+def _known_plugin_names() -> set[str]:
+    return set(_plugin_registry_mapping()) | set(_entry_point_plugins())
+
+
+def _known_skill_names() -> set[str]:
+    return {name.lower() for name in _skills_registry}
+
+
+def _resolve_plugin_class(name: str) -> Any:
+    """Resolve a plugin name to a concrete class/instance, or fail closed."""
+    candidates = _plugin_registry_mapping()
+    if name in candidates:
+        return candidates[name]
+
+    getter = getattr(plugin_registry, "get_plugin", None)
+    if not callable(getter):
+        getter = getattr(plugin_registry, "get", None)
+    if callable(getter):
+        try:
+            plugin = getter(name)
+        except Exception as exc:
+            plugin = None
+            logger.debug("plugin_registry lookup for '%s' raised: %s", name, exc)
+        if plugin is not None:
+            return plugin
+
+    external = _entry_point_plugins()
+    if name in external:
+        return external[name]
+
+    raise RuntimeError(
+        f"Plugin '{name}' is unavailable: it is neither registered in the GFL plugin "
+        "registry nor exposed through the 'gfl.plugins' entry-point group."
+    )
+
+
+def _invoke_plugin(plugin_class: Any, params: dict[str, Any]) -> Any:
+    """Instantiate and run a resolved plugin through its documented entry point."""
+    instance = plugin_class() if isinstance(plugin_class, type) else plugin_class
+    for attr in _PLUGIN_ENTRYPOINTS:
+        entry = getattr(instance, attr, None)
+        if callable(entry):
+            return entry(params)
+
+    image = getattr(plugin_class, "container_image", None) or getattr(instance, "container_image", None)
+    plugin_label = getattr(plugin_class, "__name__", str(plugin_class))
+    if image:
+        raise DependencyMissingError(
+            f"Plugin '{plugin_label}' is containerized ({image}) but exposes no in-process "
+            "entry point and this service has no container runtime dependency configured."
+        )
+    raise RuntimeError(
+        f"Plugin '{plugin_label}' exposes none of the expected entry points "
+        f"{list(_PLUGIN_ENTRYPOINTS)}; it cannot be executed."
+    )
+
+
+def _validate_reference(key: str, value: Any, path: str) -> list[str]:
+    """Check that a plugin/skill reference resolves against the live registries."""
+    if isinstance(value, str):
+        names: list[Any] = [value]
+    elif isinstance(value, (list, tuple)):
+        names = list(value)
+    else:
+        return [
+            f"{path}.{key}: reference must be a string or a list of strings, "
+            f"got {type(value).__name__}"
+        ]
+
+    is_skill_key = key.startswith("skill")
+    known_skills = _known_skill_names()
+    known_plugins = _known_plugin_names()
+    errors: list[str] = []
+
+    for name in names:
+        if not isinstance(name, str) or not name.strip():
+            errors.append(
+                f"{path}.{key}: reference must be a non-empty string, got {type(name).__name__}"
+            )
+            continue
+        label = name.strip()
+        if is_skill_key:
+            if label.lower() not in known_skills:
+                errors.append(
+                    f"{path}.{key}: Bio-Skill '{label}' is not registered "
+                    f"(available: {sorted(known_skills)})"
+                )
+        elif label not in known_plugins and label.lower() not in known_skills:
+            errors.append(
+                f"{path}.{key}: plugin '{label}' is not registered "
+                f"(available: {sorted(known_plugins)})"
+            )
+    return errors
+
+
+def _validate_ast(ast: Any) -> dict[str, Any]:
+    """Structurally and semantically validate a GFL AST."""
+    if not isinstance(ast, dict):
+        return {
+            "is_valid": False,
+            "errors": [f"AST root must be a mapping, got {type(ast).__name__}"],
+            "warnings": [],
+            "info": [],
+        }
+
+    errors: list[str] = []
+    warnings: list[str] = []
+    info: list[dict[str, Any]] = []
+
+    try:
+        nodes = list(_iter_ast_nodes(ast))
+    except ValueError as exc:
+        return {"is_valid": False, "errors": [str(exc)], "warnings": [], "info": []}
+
+    for path, node in nodes:
+        if isinstance(node, dict):
+            info.append({"path": path, "kind": "mapping", "keys": sorted(str(k) for k in node)})
+            for key, value in node.items():
+                if not isinstance(key, str):
+                    errors.append(
+                        f"{path}: mapping keys must be strings, got {type(key).__name__}"
+                    )
+                elif key in _REFERENCE_KEYS:
+                    errors.extend(_validate_reference(key, value, path))
+                elif key == "params" and not isinstance(value, dict):
+                    errors.append(
+                        f"{path}.params: 'params' must be a mapping, got {type(value).__name__}"
+                    )
+        elif isinstance(node, (list, tuple)):
+            info.append({"path": path, "kind": "sequence", "length": len(node)})
+        elif node is None or isinstance(node, (bool, int, float, str)):
+            info.append({"path": path, "kind": "null" if node is None else type(node).__name__})
+        else:
+            errors.append(f"{path}: unsupported AST value type '{type(node).__name__}'")
+
+    for section in ("experiment", "analyze"):
+        if section not in ast:
+            continue
+        section_node = ast[section]
+        if not isinstance(section_node, dict):
+            errors.append(
+                f"$.{section}: section must be a mapping, got {type(section_node).__name__}"
+            )
+        elif "params" in section_node and not isinstance(section_node["params"], dict):
+            errors.append(f"$.{section}.params: 'params' must be a mapping")
+        else:
+            info.append(
+                {
+                    "path": f"$.{section}",
+                    "kind": "section",
+                    "declares_params": "params" in section_node,
+                }
+            )
+
+    if not ast:
+        warnings.append("AST is empty; there is nothing to validate or execute")
+
+    return {"is_valid": not errors, "errors": errors, "warnings": warnings, "info": info}
+
+
+def _scan_string_value(
+    value: str,
+    add_dependency: Any,
+    file_references: list[str],
+    context_bindings: dict[str, bool],
+    context: dict[str, Any],
+) -> None:
+    stripped = value.strip()
+    if stripped:
+        extension = os.path.splitext(stripped)[1].lower()
+        if extension in _DATA_EXTENSIONS:
+            add_dependency("file", stripped)
+            file_references.append(stripped)
+    for match in _TEMPLATE_PATTERN.finditer(value):
+        name = match.group(1) or match.group(2)
+        if name:
+            context_bindings[name] = name in context
+
+
+def _infer_ast(ast: Any, context: dict[str, Any]) -> dict[str, Any]:
+    """Derive value types, external dependencies and optimisation hints from an AST."""
+    inferred_types: dict[str, str] = {}
+    dependencies: list[dict[str, Any]] = []
+    context_bindings: dict[str, bool] = {}
+    file_references: list[str] = []
+    seen: set[tuple[str, str]] = set()
+
+    def add_dependency(kind: str, name: str) -> None:
+        key = (kind, name)
+        if key in seen:
+            return
+        seen.add(key)
+        dependencies.append({"kind": kind, "name": name})
+
+    try:
+        nodes = list(_iter_ast_nodes(ast))
+    except ValueError as exc:
+        return {
+            "inferred_types": {},
+            "dependencies": [],
+            "optimizations": [{"type": "ast_too_deep", "detail": str(exc)}],
+        }
+
+    for path, node in nodes:
+        if isinstance(node, dict):
+            inferred_types[path] = "mapping"
+            for key, value in node.items():
+                if key in _REFERENCE_KEYS and isinstance(value, str) and value.strip():
+                    add_dependency("skill" if key.startswith("skill") else "plugin", value.strip())
+        elif isinstance(node, (list, tuple)):
+            inferred_types[path] = "sequence"
+        elif node is None:
+            inferred_types[path] = "null"
+        elif isinstance(node, bool):
+            inferred_types[path] = "bool"
+        elif isinstance(node, (int, float)):
+            inferred_types[path] = "number"
+        elif isinstance(node, str):
+            inferred_types[path] = "string"
+            _scan_string_value(node, add_dependency, file_references, context_bindings, context)
+        else:
+            inferred_types[path] = f"unsupported:{type(node).__name__}"
+
+    optimizations: list[dict[str, Any]] = []
+    duplicates = sorted({p for p in file_references if file_references.count(p) > 1})
+    if duplicates:
+        optimizations.append({"type": "deduplicate_data_references", "paths": duplicates})
+    if file_references:
+        optimizations.append(
+            {"type": "stage_external_files", "paths": sorted(set(file_references))}
+        )
+    unresolved = sorted(name for name, resolved in context_bindings.items() if not resolved)
+    if unresolved:
+        optimizations.append({"type": "bind_missing_context_values", "names": unresolved})
+    unused = sorted(key for key in context if key not in context_bindings)
+    if unused:
+        optimizations.append({"type": "prune_unused_context_keys", "keys": unused})
+
+    return {
+        "inferred_types": inferred_types,
+        "dependencies": dependencies,
+        "optimizations": optimizations,
+    }
+
+
+def _collect_execution_steps(ast: Any) -> list[dict[str, Any]]:
+    """Collect executable workflow steps (plugin/skill references) in document order."""
+    steps: list[dict[str, Any]] = []
+    if not isinstance(ast, dict):
+        return steps
+
+    known_skills = _known_skill_names()
+    for path, node in _iter_ast_nodes(ast):
+        if not isinstance(node, dict):
+            continue
+        for key in _STEP_KEYS:
+            if key not in node:
+                continue
+            value = node[key]
+            names = value if isinstance(value, (list, tuple)) else [value]
+            for name in names:
+                if not isinstance(name, str) or not name.strip():
+                    continue
+                label = name.strip()
+                kind = "skill" if key.startswith("skill") or label.lower() in known_skills else "plugin"
+                steps.append({"path": path, "name": label, "kind": kind, "node": node})
+    return steps
+
+
+def _execute_step(step: dict[str, Any], context_params: dict[str, Any]) -> dict[str, Any]:
+    """Run a single workflow step against the resolved plugin or Bio-Skill."""
+    name = step["name"]
+    kind = step["kind"]
+    node = step["node"]
+
+    inputs = dict(context_params)
+    node_params = node.get("params")
+    if isinstance(node_params, dict):
+        inputs.update(node_params)
+
+    started = time.perf_counter()
+    if kind == "skill":
+        skill = _skills_registry.get(name.lower())
+        if skill is None:
+            raise RuntimeError(
+                f"Bio-Skill '{name}' referenced by the workflow is not registered "
+                f"(available: {sorted(_skills_registry)})"
+            )
+        outcome = skill.execute(inputs)
+    else:
+        outcome = _invoke_plugin(_resolve_plugin_class(name), inputs)
+    duration = time.perf_counter() - started
+
+    if isinstance(outcome, dict):
+        success = bool(outcome.get("success", True))
+        error = outcome.get("error")
+        payload = outcome.get("data", outcome)
+    else:
+        success = True
+        error = None
+        payload = outcome
+
+    if not success:
+        raise RuntimeError(
+            f"Workflow step '{name}' ({kind}) reported failure: {error or 'no details provided'}"
+        )
+
+    return {
+        "step": name,
+        "kind": kind,
+        "path": step["path"],
+        "success": True,
+        "duration_seconds": round(duration, 6),
+        "result": _json_safe(payload),
+    }
+
+
 @app.get("/health")
 async def health_check() -> dict[str, Any]:
     """Health check endpoint"""
@@ -115,11 +529,12 @@ async def parse_gfl_endpoint(request: ParseRequest) -> ParseResponse:
 async def validate_ast(request: ValidateRequest) -> ValidateResponse:
     """Validate AST"""
     try:
-        # For simplicity, we're just returning a basic validation result
-        # In a full implementation, this would perform detailed semantic validation
-        validation_result = {"is_valid": True, "errors": [], "warnings": [], "info": []}
-
-        return ValidateResponse(success=True, validation_result=validation_result)
+        validation_result = _validate_ast(request.ast)
+        return ValidateResponse(
+            success=validation_result["is_valid"],
+            message="" if validation_result["is_valid"] else "; ".join(validation_result["errors"]),
+            validation_result=validation_result,
+        )
     except Exception as e:
         return ValidateResponse(success=False, message=f"Error validating AST: {str(e)}")
 
@@ -128,10 +543,7 @@ async def validate_ast(request: ValidateRequest) -> ValidateResponse:
 async def infer_ast(request: InferRequest) -> InferResponse:
     """Perform inference on AST"""
     try:
-        # For simplicity, we're just returning a basic inference result
-        # In a full implementation, this would perform detailed inference
-        inference_result: dict[str, Any] = {"inferred_types": {}, "dependencies": [], "optimizations": []}
-
+        inference_result: dict[str, Any] = _infer_ast(request.ast, request.context)
         return InferResponse(success=True, inference_result=inference_result)
     except Exception as e:
         return InferResponse(success=False, message=f"Error performing inference: {str(e)}")
@@ -163,15 +575,28 @@ async def execute_ast(request: ExecuteRequest) -> ExecuteResponse:
                 logger.error(f"Data staging failed: {e}")
                 return ExecuteResponse(success=False, message=f"Data staging failed: {str(e)}")
 
-        # Execute the workflow with staged parameters
-        # For now, we're returning a basic execution result
-        # In a full implementation, this would execute the GFL workflow with the staged files
+        # Resolve and run every workflow step declared by the AST
+        workflow_started = time.perf_counter()
+        steps = _collect_execution_steps(request.ast)
+        if not steps:
+            raise RuntimeError(
+                "AST does not declare any executable step: no 'plugin', 'plugins', "
+                "'skill', 'skills', 'uses' or 'use' reference was found."
+            )
+
+        step_results = [_execute_step(step, plugin_params) for step in steps]
+        workflow_duration = time.perf_counter() - workflow_started
+
         result = {
             "status": "success",
-            "output": "GFL execution completed",
-            "metrics": {},
+            "output": f"Executed {len(step_results)} workflow step(s)",
+            "metrics": {
+                "steps_executed": len(step_results),
+                "duration_seconds": round(workflow_duration, 6),
+            },
+            "steps": step_results,
             "staged_files": (list(data_staging_manager.staged_files.keys()) if data_staging_manager else []),
-            "plugin_params": plugin_params,
+            "plugin_params": _json_safe(plugin_params),
         }
 
         return ExecuteResponse(success=True, result=result)
