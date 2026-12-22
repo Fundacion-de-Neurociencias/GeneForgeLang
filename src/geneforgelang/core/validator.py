@@ -188,6 +188,7 @@ class EnhancedSemanticValidator:
             "nc_structure",
             "non_canonical_translation",
             "recoding_profile",
+            "loci",
         }
         found_blocks = set(ast.keys()) & main_blocks
 
@@ -203,7 +204,7 @@ class EnhancedSemanticValidator:
             error.add_context("available_blocks", list(main_blocks))
 
         # Check for unknown top-level keys
-        valid_top_level = main_blocks | {"metadata", "imports", "exports", "output"}
+        valid_top_level = main_blocks | {"metadata", "imports", "import_schemas", "exports", "output"}
         unknown_keys = set(ast.keys()) - valid_top_level
 
         for key in unknown_keys:
@@ -314,6 +315,8 @@ class EnhancedSemanticValidator:
                 self._validate_non_canonical_na_block(block_content)
             elif block_name in ("non_canonical_translation", "recoding_profile"):
                 self._validate_non_canonical_translation_block(block_content)
+            elif block_name == "loci":
+                self._validate_loci_block(block_content)
             elif block_name == "pathways":
                 # Pathways are validated during collection
                 pass
@@ -518,22 +521,136 @@ class EnhancedSemanticValidator:
                     f"Rule {i} missing required 'if' field",
                     ErrorCodes.SEMANTIC_MISSING_REQUIRED_FIELD,
                 ).add_fix(f"Add 'if: <condition>' to rule {i}")
-            elif not isinstance(rule["if"], dict):
+            elif not isinstance(rule["if"], (dict, list)):
                 self.result.add_error(
-                    f"Rule {i} 'if' field must be a dictionary",
+                    f"Rule {i} 'if' field must be a dictionary or list",
                     ErrorCodes.SEMANTIC_INVALID_FIELD_TYPE,
-                ).add_fix(f"Format 'if' field as a dictionary in rule {i}")
+                ).add_fix(f"Format 'if' field as a dictionary or list in rule {i}")
+            elif isinstance(rule["if"], list):
+                self._validate_spatial_predicates(i, rule["if"])
 
             if "then" not in rule:
                 self.result.add_error(
                     f"Rule {i} missing required 'then' field",
                     ErrorCodes.SEMANTIC_MISSING_REQUIRED_FIELD,
                 ).add_fix(f"Add 'then: <consequence>' to rule {i}")
-            elif not isinstance(rule["then"], dict):
+            elif not isinstance(rule["then"], (dict, list)):
                 self.result.add_error(
-                    f"Rule {i} 'then' field must be a dictionary",
+                    f"Rule {i} 'then' field must be a dictionary or list",
                     ErrorCodes.SEMANTIC_INVALID_FIELD_TYPE,
-                ).add_fix(f"Format 'then' field as a dictionary in rule {i}")
+                ).add_fix(f"Format 'then' field as a dictionary or list in rule {i}")
+
+    def _validate_spatial_predicates(self, rule_index: int, conditions: list[Any]) -> None:
+        """Validate typed spatial predicates inside list-valued rule 'if' clauses."""
+        predicate_requirements = {
+            "is_within": ("element", "locus"),
+            "distance_between": ("element_a", "element_b"),
+            "is_in_contact": ("element_a", "element_b", "hic_map"),
+        }
+        logical_combinators = {"not", "and", "or"}
+        for j, cond in enumerate(conditions):
+            if not isinstance(cond, dict) or "type" not in cond:
+                continue
+            pred_type = cond["type"]
+            if pred_type in logical_combinators:
+                nested = cond.get("conditions")
+                if isinstance(nested, list):
+                    self._validate_spatial_predicates(rule_index, nested)
+                elif isinstance(cond.get("condition"), dict):
+                    self._validate_spatial_predicates(rule_index, [cond["condition"]])
+                continue
+            if pred_type not in predicate_requirements:
+                self.result.add_error(
+                    f"Rule {rule_index} condition {j} uses unknown spatial predicate type '{pred_type}'",
+                    ErrorCodes.SEMANTIC_INVALID_FIELD_TYPE,
+                ).add_fix(f"Use one of: {', '.join(sorted(predicate_requirements))}")
+                continue
+            for req_field in predicate_requirements[pred_type]:
+                if req_field not in cond:
+                    self.result.add_error(
+                        f"Rule {rule_index} spatial predicate '{pred_type}' missing required field '{req_field}'",
+                        ErrorCodes.SEMANTIC_MISSING_REQUIRED_FIELD,
+                    ).add_fix(f"Add '{req_field}: <value>' to '{pred_type}' predicate")
+
+    def _validate_loci_block(self, loci_block: Any) -> None:
+        """Validate the v1.3.0 / v1.5.0 loci block structure."""
+        if not isinstance(loci_block, list):
+            self.result.add_error(
+                "Loci block must be a list of locus definitions",
+                ErrorCodes.SEMANTIC_INVALID_FIELD_TYPE,
+            ).add_fix("Format loci as a list of dictionaries with id, chromosome, start, and end fields")
+            return
+
+        for i, locus in enumerate(loci_block):
+            if not isinstance(locus, dict):
+                self.result.add_error(
+                    f"Locus {i} must be a dictionary",
+                    ErrorCodes.SEMANTIC_INVALID_FIELD_TYPE,
+                ).add_fix(f"Format locus {i} as a dictionary")
+                continue
+
+            for req_field in ("id", "chromosome", "start", "end"):
+                if req_field not in locus:
+                    self.result.add_error(
+                        f"Locus {i} missing required '{req_field}' field",
+                        ErrorCodes.SEMANTIC_MISSING_REQUIRED_FIELD,
+                    ).add_fix(f"Add '{req_field}: <value>' to locus {i}")
+
+            if "id" in locus and not isinstance(locus["id"], str):
+                self.result.add_error(
+                    f"Locus {i} 'id' must be a string",
+                    ErrorCodes.TYPE_INVALID_TYPE,
+                )
+            if "chromosome" in locus and not isinstance(locus["chromosome"], str):
+                self.result.add_error(
+                    f"Locus {i} 'chromosome' must be a string",
+                    ErrorCodes.TYPE_INVALID_TYPE,
+                )
+
+            start = locus.get("start")
+            end = locus.get("end")
+            if "start" in locus and (not isinstance(start, int) or isinstance(start, bool)):
+                self.result.add_error(
+                    f"Locus {i} 'start' must be an integer",
+                    ErrorCodes.TYPE_INVALID_TYPE,
+                )
+            if "end" in locus and (not isinstance(end, int) or isinstance(end, bool)):
+                self.result.add_error(
+                    f"Locus {i} 'end' must be an integer",
+                    ErrorCodes.TYPE_INVALID_TYPE,
+                )
+            if (
+                isinstance(start, int)
+                and not isinstance(start, bool)
+                and isinstance(end, int)
+                and not isinstance(end, bool)
+                and start > end
+            ):
+                self.result.add_error(
+                    f"Locus {i} has start ({start}) greater than end ({end})",
+                    ErrorCodes.SEMANTIC_INVALID_FIELD_TYPE,
+                ).add_fix("Ensure start <= end for genomic locus coordinates")
+
+            if "haplotype_panel" in locus and not isinstance(locus["haplotype_panel"], str):
+                self.result.add_error(
+                    f"Locus {i} 'haplotype_panel' must be a string path",
+                    ErrorCodes.TYPE_INVALID_TYPE,
+                )
+
+            if "elements" in locus:
+                elements = locus["elements"]
+                if not isinstance(elements, list):
+                    self.result.add_error(
+                        f"Locus {i} 'elements' must be a list",
+                        ErrorCodes.SEMANTIC_INVALID_FIELD_TYPE,
+                    )
+                else:
+                    for j, elem in enumerate(elements):
+                        if not isinstance(elem, dict) or "id" not in elem or "type" not in elem:
+                            self.result.add_error(
+                                f"Locus {i} element {j} must be a dictionary with 'id' and 'type'",
+                                ErrorCodes.SEMANTIC_INVALID_FIELD_TYPE,
+                            )
 
     def _validate_hypothesis_block(self, hypothesis_block: Any) -> None:
         """Validate the hypothesis block structure."""

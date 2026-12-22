@@ -42,6 +42,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - These releases require Python 3.10 or newer, so the pins carry the marker `python_version >= '3.10'`. The core library still installs on Python 3.9; the `web`, `ml` and `dev` extras add these packages only on 3.10+
 
 ### Added
+- **Loci, Locityper haplotyping & spatial predicates conformance support (`14/36 → 27/36`)**:
+  - Added `schema/locityper_types.yml` defining `BAM` and `LocusGenotypeResult`.
+  - Registered `loci` as a main block and `import_schemas` as a valid top-level block in `src/geneforgelang/core/validator.py`, with `_validate_loci_block` checking coordinates (`start <= end`), `elements`, and `haplotype_panel`.
+  - Allowed list-valued `if` and `then` clauses in `rules` blocks (v1.3.0 / v1.5.0 syntax) and added `_validate_spatial_predicates` for `is_within`, `distance_between`, `is_in_contact`, and logical combinators (`and`, `or`, `not`).
+  - Removed all 13 newly passing cases from `tests/conformance_suite/known_failures.json` and added unit tests in `tests/unit/test_loci_locityper_validation.py`.
 - **Core semantics & v1.2.0 conformance rules (`9/36 → 14/36`)**:
   - Added core semantic error codes `INVALID_SEQUENCE`, `VIABILITY_VIOLATION`, and `AMBIGUOUS_TARGET` in `src/geneforgelang/core/errors.py` (preserved unprefixed).
   - Validated `experiment.params.sequence` against IUPAC DNA alphabet (`INVALID_SEQUENCE`), knockouts targeting `ESSENTIAL` genes declared in `context.invariants` (`VIABILITY_VIOLATION`), and un-disambiguated multi-copy repeat locus families (`AMBIGUOUS_TARGET`).

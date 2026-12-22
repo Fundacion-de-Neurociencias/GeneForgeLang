@@ -492,7 +492,7 @@ GeneForgeLang/
 python -m geneforgelang.conformance tests/conformance_suite
 ```
 
-Today 14 of 36 cases pass and 22 are listed as known failures, because the validator does not implement those constructs yet. See [tests/conformance_suite/README.md](tests/conformance_suite/README.md).
+Today 27 of 36 cases pass and 9 are listed as known failures, because the validator does not implement those constructs yet. See [tests/conformance_suite/README.md](tests/conformance_suite/README.md).
 
 ### Contributing
 
