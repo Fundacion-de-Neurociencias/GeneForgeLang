@@ -9,9 +9,11 @@ execution and Bio-Skills — to any conformant downstream runtime or client.
 import json
 import logging
 import os
+import platform
 import re
 import time
-from importlib.metadata import entry_points
+from datetime import datetime, timezone
+from importlib.metadata import PackageNotFoundError, entry_points, version
 from typing import Any, Iterator, Optional
 
 import yaml
@@ -110,6 +112,16 @@ _STEP_KEYS: tuple[str, ...] = ("plugin", "plugins", "skill", "skills", "uses", "
 
 #: Entry-point methods probed, in order, when invoking a resolved plugin.
 _PLUGIN_ENTRYPOINTS: tuple[str, ...] = ("execute", "process", "process_data", "run")
+
+#: Distribution names of the optional scientific engines that may back the
+#: Bio-Skills. Their presence is probed at runtime and recorded in
+#: reproducibility packages; a missing engine is reported, never faked.
+_OPTIONAL_ENGINES: tuple[str, ...] = (
+    "biopython",
+    "clinvar-api",
+    "gnomad-api",
+    "ensembl-api",
+)
 
 #: File extensions recognised as external data references during inference.
 _DATA_EXTENSIONS = frozenset(
@@ -641,6 +653,49 @@ _register_bio_skills()
 # ---------------------------------------------------------------------------
 
 
+def _engine_versions() -> dict[str, str]:
+    """Report the installed version of each optional scientific engine.
+
+    Engines that are not installed are recorded explicitly as unavailable so a
+    reproducibility package never implies a capability that is absent.
+    """
+    engines: dict[str, str] = {}
+    for distribution in _OPTIONAL_ENGINES:
+        try:
+            engines[distribution] = version(distribution)
+        except PackageNotFoundError:
+            engines[distribution] = "not-installed"
+        except Exception as exc:  # pragma: no cover - defensive
+            engines[distribution] = f"unknown ({exc})"
+    return engines
+
+
+def _build_reproducibility_package(
+    skill: Any,
+    inputs: dict[str, Any],
+    duration: float,
+) -> dict[str, Any]:
+    """Assemble a local, self-describing reproducibility record for a skill run."""
+    metadata: dict[str, Any] = {
+        "name": getattr(skill, "name", None),
+        "version": getattr(skill, "version", None),
+        "description": getattr(skill, "description", None),
+    }
+    return {
+        "skill": {k: v for k, v in metadata.items() if v is not None},
+        "inputs": _json_safe(inputs),
+        "executed_at": datetime.now(timezone.utc).isoformat(),
+        "duration_seconds": round(duration, 6),
+        "plugin_registry": sorted(_plugin_registry_mapping()),
+        "entry_point_plugins": sorted(_entry_point_plugins()),
+        "engines": _engine_versions(),
+        "runtime": {
+            "python": platform.python_version(),
+            "platform": platform.platform(),
+        },
+    }
+
+
 @app.post("/api/v2/skills/execute", response_model=SkillExecuteResponse)
 async def execute_skill(request: SkillExecuteRequest) -> SkillExecuteResponse:
     """
@@ -649,151 +704,55 @@ async def execute_skill(request: SkillExecuteRequest) -> SkillExecuteResponse:
     """
     skill_name = request.skill_name.lower()
     if skill_name not in _skills_registry:
-        available = list(_skills_registry.keys())
+        available = sorted(_skills_registry)
         return SkillExecuteResponse(
             success=False,
-            message=f"Skill '{skill_name}' not found. Available: {available}",
+            message=(
+                f"Bio-Skill '{request.skill_name}' is not registered "
+                f"(available: {available})"
+            ),
         )
+
     skill = _skills_registry[skill_name]
+    inputs = dict(request.inputs)
+
+    started = time.perf_counter()
     try:
-        result = skill.execute(request.inputs)
-        return SkillExecuteResponse(
-            success=result["success"],
-            message="" if result["success"] else result.get("error", "Unknown error"),
-            data=result.get("data"),
-            reproducibility_package=result.get("reproducibility_package"),
-        )
-    except Exception as e:
-        logger.error(f"Skill execution failed for '{skill_name}': {e}")
+        outcome = skill.execute(inputs)
+    except DependencyMissingError as exc:
+        # Fail closed: the skill needs an engine that is not installed here.
+        logger.error("Bio-Skill '%s' cannot run: %s", skill_name, exc)
+        raise HTTPException(status_code=503, detail=str(exc))
+    except Exception as exc:
+        logger.exception("Bio-Skill '%s' execution failed", skill_name)
         return SkillExecuteResponse(
             success=False,
-            message=f"Error executing skill '{skill_name}': {str(e)}",
+            message=f"Bio-Skill '{skill_name}' failed: {exc}",
+        )
+    duration = time.perf_counter() - started
+
+    if isinstance(outcome, dict):
+        success = bool(outcome.get("success", True))
+        error = outcome.get("error")
+        data = outcome.get("data", outcome)
+    else:
+        success = True
+        error = None
+        data = outcome
+
+    if not success:
+        return SkillExecuteResponse(
+            success=False,
+            message=(
+                f"Bio-Skill '{skill_name}' reported failure: "
+                f"{error or 'no details provided'}"
+            ),
         )
 
-
-@app.get("/api/v2/skills")
-async def list_skills() -> dict[str, Any]:
-    """List all registered local Bio-Skills."""
-    return {
-        "success": True,
-        "skills": [
-            {
-                "name": s.name,
-                "version": s.version,
-                "author": s.author,
-                "description": s.description,
-                "skill_type": s.skill_type,
-                "local_execution": True,
-            }
-            for s in _skills_registry.values()
-        ],
-    }
-
-
-@app.get("/api/v2/plugins")
-async def list_plugins() -> dict[str, Any]:
-    """List available plugins"""
-    # Discover plugins dynamically using entry points
-    discovered_plugins = []
-
-    # Get built-in plugins
-    for name, plugin_class in plugin_registry._plugins.items():
-        discovered_plugins.append(
-            {
-                "name": name,
-                "version": getattr(plugin_class, "version", "1.0.0"),
-                "description": getattr(plugin_class, "description", f"{name} plugin"),
-                "capabilities": ["process_data"],
-                "status": "active",
-            }
-        )
-
-    # Get external plugins from entry points
-    try:
-        eps = entry_points(group="gfl.plugins")  # type: ignore[call-arg]
-        for ep in eps:
-            try:
-                plugin_class = ep.load()  # type: ignore[attr-defined]
-                discovered_plugins.append(
-                    {
-                        "name": ep.name,  # type: ignore[attr-defined]
-                        "version": getattr(plugin_class, "version", "1.0.0"),
-                        "description": getattr(plugin_class, "description", f"{ep.name} plugin"),
-                        "capabilities": ["process_data"],
-                        "status": "active",
-                    }
-                )
-            except Exception as e:
-                logger.error(f"Failed to load plugin {ep.name}: {e}")
-    except Exception as e:
-        logger.error(f"Failed to discover entry point plugins: {e}")
-
-    # Add hardcoded plugins for compatibility
-    hardcoded_plugins = [
-        {
-            "name": "crispr_design",
-            "version": "1.0.0",
-            "description": "CRISPR guide design plugin",
-            "capabilities": ["design_crispr_guides", "off_target_analysis"],
-            "status": "active",
-            "is_containerized": True,
-            "container_image": "biocontainers/crispr-designer:v1.0.0_cv1",
-            "inputs": [{"name": "input_sequence", "schema_type": "FASTA"}],
-            "outputs": [{"name": "guide_rnas", "schema_type": "CSV"}],
-        },
-        {
-            "name": "protein_design",
-            "version": "1.0.0",
-            "description": "Protein design plugin",
-            "capabilities": ["inverse_design", "property_prediction"],
-            "status": "active",
-            "is_containerized": True,
-            "container_image": "biocontainers/protein-designer:v1.0.0_cv1",
-            "inputs": [{"name": "target_structure", "schema_type": "PDB"}],
-            "outputs": [{"name": "designed_protein", "schema_type": "PDB"}],
-        },
-        {
-            "name": "data_analysis",
-            "version": "1.0.0",
-            "description": "Data analysis plugin",
-            "capabilities": ["statistical_analysis", "visualization"],
-            "status": "active",
-            "is_containerized": False,
-            "inputs": [{"name": "input_data", "schema_type": "CSV"}],
-            "outputs": [{"name": "analysis_results", "schema_type": "JSON"}],
-        },
-        {
-            "name": "sequence_alignment",
-            "version": "1.0.0",
-            "description": "Sequence alignment plugin",
-            "capabilities": ["align_sequences", "generate_bam"],
-            "status": "active",
-            "is_containerized": True,
-            "container_image": "biocontainers/sequence-aligner:v1.0.0_cv1",
-            "inputs": [{"name": "reference_genome", "schema_type": "FASTA"}, {"name": "reads", "schema_type": "FASTQ"}],
-            "outputs": [{"name": "aligned_reads", "schema_type": "BAM"}],
-        },
-        {
-            "name": "variant_calling",
-            "version": "1.0.0",
-            "description": "Variant calling plugin",
-            "capabilities": ["call_variants", "annotate_variants"],
-            "status": "active",
-            "is_containerized": True,
-            "container_image": "biocontainers/variant-caller:v1.0.0_cv1",
-            "inputs": [{"name": "aligned_reads", "schema_type": "BAM"}],
-            "outputs": [{"name": "variants", "schema_type": "VCF"}],
-        },
-    ]
-
-    # Combine all plugins
-    all_plugins = discovered_plugins + hardcoded_plugins
-
-    return {"success": True, "plugins": all_plugins}
-
-
-if __name__ == "__main__":
-    import uvicorn
-
-    port = int(os.environ.get("PORT", 8000))
-    uvicorn.run(app, host="127.0.0.1", port=port, log_level="info")
+    reproducibility_package = _build_reproducibility_package(skill, inputs, duration)
+    return SkillExecuteResponse(
+        success=True,
+        message=f"Bio-Skill '{skill_name}' completed in {duration:.3f}s",
+        data=_json_safe(data),
+        reproducibility_package=reproducibility_package,
+    )
