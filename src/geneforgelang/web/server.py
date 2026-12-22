@@ -61,6 +61,9 @@ except ImportError:
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
 
+# Import string used by uvicorn's auto-reloader (reload requires a module path)
+APP_IMPORT_STRING = "geneforgelang.web.server:app"
+
 # Global state
 inference_engine = None
 api_stats = {
@@ -274,6 +277,47 @@ def create_success_response(data: Any, message: str = "Success", execution_time:
         "timestamp": datetime.now().isoformat(),
         "execution_time_ms": execution_time,
     }
+
+
+def _as_mapping(result: Any) -> dict[str, Any]:
+    """Coerce a parser/inference result into a JSON-serializable mapping."""
+    if isinstance(result, dict):
+        return result
+    if result is None:
+        return {}
+    if isinstance(result, (list, tuple)):
+        return {"items": list(result)}
+    if hasattr(result, "model_dump"):
+        try:
+            return dict(result.model_dump())
+        except Exception:  # pragma: no cover - defensive
+            pass
+    if hasattr(result, "_asdict"):
+        try:
+            return dict(result._asdict())
+        except Exception:  # pragma: no cover - defensive
+            pass
+    if hasattr(result, "__dict__"):
+        return {k: v for k, v in vars(result).items() if not k.startswith("_")}
+    return {"value": result}
+
+
+def _normalize_validation_result(validation_result: Any) -> tuple[list[str], list[str]]:
+    """Normalize the supported validation result shapes into (errors, warnings)."""
+    if validation_result is None:
+        return [], []
+
+    if isinstance(validation_result, (list, tuple)):
+        return [str(item) for item in validation_result], []
+
+    if isinstance(validation_result, dict):
+        errors = [str(e) for e in (validation_result.get("errors") or [])]
+        warnings = [str(w) for w in (validation_result.get("warnings") or [])]
+        return errors, warnings
+
+    errors = [str(e) for e in (getattr(validation_result, "errors", None) or [])]
+    warnings = [str(w) for w in (getattr(validation_result, "warnings", None) or [])]
+    return errors, warnings
 
 
 # API Routes
@@ -523,7 +567,8 @@ async def get_model_info(model_name: str):
 @rate_limit_decorator
 async def upload_and_parse(request: Request, file: UploadFile = File(...)):
     """Upload and parse a GFL file."""
-    if not file.filename.endswith((".gfl", ".yml", ".yaml", ".txt")):
+    filename = file.filename or ""
+    if not filename.endswith((".gfl", ".yml", ".yaml", ".txt")):
         raise HTTPException(status_code=400, detail="Invalid file type. Use .gfl, .yml, .yaml, or .txt")
 
     try:
@@ -531,7 +576,7 @@ async def upload_and_parse(request: Request, file: UploadFile = File(...)):
         gfl_content = content.decode("utf-8")
 
         # Parse the content
-        gfl_request = GFLParseRequest(content=gfl_content, filename=file.filename)
+        gfl_request = GFLParseRequest(content=gfl_content, filename=filename)
         return await parse_gfl(request, gfl_request)
 
     except UnicodeDecodeError:
@@ -578,32 +623,83 @@ async def get_stats():
     )
 
 
-# Async workflow execution (placeholder for future enhancement)
+# Workflow execution
 @app.post("/workflow/execute")
 async def execute_workflow(background_tasks: BackgroundTasks, gfl_request: WorkflowExecutionRequest):
-    """Execute a GFL workflow asynchronously."""
-    # For now, this is a placeholder that performs validation and inference
+    """Execute a GFL workflow: parse, validate, and run inference on the workflow AST.
+
+    ``background_tasks`` is retained for API compatibility; execution itself is
+    performed inline so that the response contains the real workflow results.
+    """
+    if not HAS_GFL_API:
+        raise HTTPException(status_code=503, detail="GFL API not available")
+
+    start_time = time.time()
+
     try:
+        # Parse the workflow source
         ast = parse(gfl_request.content)
+
+        # Validate before any execution
         validation_result = validate(ast)
+        errors, warnings = _normalize_validation_result(validation_result)
+        if errors:
+            raise HTTPException(status_code=400, detail=f"Validation errors: {errors}")
 
-        if isinstance(validation_result, list) and validation_result:
-            raise HTTPException(status_code=400, detail=f"Validation errors: {validation_result}")
+        workflow_id = f"workflow_{int(time.time() * 1000)}"
+        parameters = dict(gfl_request.parameters or {})
+        ast_payload = ast if isinstance(ast, (dict, list)) else _as_mapping(ast)
 
-        # In a real implementation, this would queue the workflow for execution
-        workflow_id = f"workflow_{int(time.time())}"
+        if gfl_request.dry_run:
+            execution: dict[str, Any] = {
+                "status": "dry_run_complete",
+                "executed": False,
+                "inference": None,
+            }
+        else:
+            if inference_engine is None:
+                raise RuntimeError(
+                    "Inference engine is not available; workflow execution requires the "
+                    "enhanced inference engine (install/enable the GFL API dependencies)."
+                )
+
+            model_name = str(parameters.get("model_name", "heuristic"))
+            inference = _as_mapping(infer_enhanced(ast, model_name=model_name, explain=True))
+            execution = {
+                "status": "completed",
+                "executed": True,
+                "inference": {
+                    "prediction": inference.get("label", inference.get("prediction")),
+                    "confidence": inference.get("confidence", 0.0),
+                    "explanation": inference.get("explanation", ""),
+                    "model_used": inference.get("model_used", model_name),
+                    "features_used": inference.get("features_used"),
+                },
+            }
 
         return create_success_response(
             data={
                 "workflow_id": workflow_id,
-                "status": "queued" if not gfl_request.dry_run else "dry_run_complete",
+                "status": execution["status"],
                 "message": (
-                    "Workflow queued for execution" if not gfl_request.dry_run else "Dry run validation passed"
+                    "Dry run validation passed" if gfl_request.dry_run else "Workflow executed successfully"
                 ),
+                "ast": ast_payload,
+                "validation": {
+                    "is_valid": not errors,
+                    "errors": errors,
+                    "warnings": warnings,
+                },
+                "parameters": parameters,
+                "executed": execution["executed"],
+                "inference": execution["inference"],
             },
-            message="Workflow processing initiated",
+            message="Workflow processing completed",
+            execution_time=(time.time() - start_time) * 1000,
         )
 
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Workflow execution error: {e}")
         raise HTTPException(status_code=500, detail=f"Workflow execution error: {str(e)}")
@@ -634,8 +730,10 @@ def create_app() -> FastAPI:
 
 def run_server(host: str = "127.0.0.1", port: int = 8000, reload: bool = False):
     """Run the API server."""
+    # uvicorn's auto-reloader requires an import string; otherwise serve the app instance.
+    target: Any = APP_IMPORT_STRING if reload else app
     config = uvicorn.Config(
-        "gfl.api_server:app",
+        target,
         host=host,
         port=port,
         reload=reload,
