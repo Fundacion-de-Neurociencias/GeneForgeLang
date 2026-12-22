@@ -66,7 +66,12 @@ To ensure consistency across the ecosystem, GFL maintains a set of formal specif
 *   [Versioning Policy](docs/spec/versioning_policy.md): How the language evolves.
 
 ### Mechanized Verification (Lean 4 — `formal/`)
-The [`formal/`](formal/README.md) package provides Mathlib-free Lean 4 (`v4.36.0`) proofs of GFL's core semantic invariants—verifying the Epistemic Product Lattice laws and valid-state subspace closure (`EpistemicLattice.lean`), the `EvidenceContract` transition DFA (`EvidenceDFA.lean`), and RFC 003's `ScaleLevel` total order and cross-scale bridge properties (`MultiscaleRFC003.lean`). Run `cd formal && lake build` to verify locally.
+The [`formal/`](formal/README.md) package provides Mathlib-free Lean 4 (`v4.36.0`) proofs of GFL's core semantic invariants—verifying the Epistemic Product Lattice laws and valid-state subspace closure (`EpistemicLattice.lean`), the `EvidenceContract` transition DFA (`EvidenceDFA.lean`), and RFC 003's `ScaleLevel` total order, cross-scale bridge properties, and interaction trajectory invariants (`I-INT-1`, `I-INT-2`) (`MultiscaleRFC003.lean`). Run `cd formal && lake build` to verify locally.
+
+### Outer-Layer Metadata Extensions (`src/geneforgelang/extensions/`)
+Provider-neutral, amputable metadata-only extensions (`semantic_role: metadata_only`, [ADR-0002](docs/adr/0002-syntactic-minimality.md)):
+- **`protein_evidence`** ([guide](docs/protein_foundation_extension.md)): external protein foundation model metadata (e.g., ESM, AlphaFold references and bounded scores).
+- **`interaction_evidence`** ([guide](docs/interaction_trajectory_extension.md)): spatio-temporal molecular interaction trajectory references, single-token perturbation annotations, and bounded non-causal metrics (no score promotion).
 
 ## Key Features
 
