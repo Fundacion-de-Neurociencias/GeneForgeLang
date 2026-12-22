@@ -34,7 +34,6 @@ class GFLExecutionEngine:
                 ``simulated`` or ``stub`` and ``allow_simulated`` is not ``True``.
                 When it is, the result is labelled ``simulated``.
         """
-        print(design_block)
         model_name = design_block.get("model")
         if not model_name:
             raise ExecutionError("Design block missing 'model' parameter")
