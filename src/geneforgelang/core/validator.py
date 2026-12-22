@@ -3766,7 +3766,7 @@ class EnhancedSemanticValidator:
             error.add_fix(f"Use one of: {', '.join(valid_types)}")
             error.add_context("valid_types", list(valid_types))
 
-    def _validate_experiment_params(self, params: Any, experiment_type: str | None = None) -> None:
+    def _validate_experiment_params(self, params: Any, experiment_type: Optional[str] = None) -> None:
         """Validate experiment parameters."""
         if not isinstance(params, dict):
             self.result.add_error(
