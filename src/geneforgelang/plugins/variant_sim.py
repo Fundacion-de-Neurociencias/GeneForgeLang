@@ -80,9 +80,14 @@ class VariantSimulationPlugin:
                 raise ValueError("Parameter 'dna_sequence' is required for translate_dna.")
 
             # Usar el código genético definido en el módulo cargado
-            genetic_code = self._require_module_attribute("define_genetic_code")
+            genetic_code = self._genetic_code_table()
             translate = self._require_module_function("translate_dna")
-            result = translate(dna_sequence, genetic_code)
+            if genetic_code is not None:
+                result = translate(dna_sequence, genetic_code)
+            else:
+                # El módulo no expone una tabla utilizable: Biopython es el
+                # motor real de traducción (falla cerrado si no está instalado).
+                result = self._translate(dna_sequence)
             logger.info(f"Translated DNA: {dna_sequence} to Amino Acids: {result}")
             return result
 
@@ -162,6 +167,9 @@ class VariantSimulationPlugin:
 
     def _translate(self, dna_sequence: str) -> str:
         """Translate using the repository genetic code, falling back to Biopython."""
+        if not dna_sequence:
+            raise ValueError("Parameter 'dna_sequence' must be a non-empty string to translate.")
+
         genetic_code = self._genetic_code_table()
         if genetic_code:
             translate = getattr(self.simulate_variant_effect_module, "translate_dna", None)
@@ -174,6 +182,7 @@ class VariantSimulationPlugin:
                     return str(protein)
 
             protein = []
+            uncovered = []
             usable_length = len(dna_sequence) - (len(dna_sequence) % 3)
             for index in range(0, usable_length, 3):
                 codon = dna_sequence[index:index + 3].upper()
@@ -182,11 +191,50 @@ class VariantSimulationPlugin:
                 elif codon.lower() in genetic_code:
                     protein.append(str(genetic_code[codon.lower()]))
                 else:
-                    protein.append("?")
-            return "".join(protein)
+                    uncovered.append(codon)
 
-        bio_seq = self._require_biopython()
-        return str(bio_seq(dna_sequence).translate())
+            if not uncovered:
+                return "".join(protein)
+
+            # La tabla del repositorio no cubre todos los codones presentes:
+            # se delega a la tabla de codones estándar de Biopython en lugar de
+            # emitir caracteres comodín inventados.
+            return self._translate_with_biopython(dna_sequence, genetic_code)
+
+        return self._translate_with_biopython(dna_sequence, None)
+
+    @staticmethod
+    def _translate_with_biopython(dna_sequence: str, genetic_code=None) -> str:
+        """Translate with Biopython's standard codon table merged with the repo code."""
+        try:
+            from Bio.Data import CodonTable
+        except ImportError as exc:  # pragma: no cover - depends on environment
+            raise DependencyMissingError(
+                "Biopython ('Bio') is required to translate sequences when the loaded "
+                "simulate_variant_effect module does not expose a usable genetic code "
+                "table. Install it with `pip install biopython`."
+            ) from exc
+
+        table = dict(CodonTable.unambiguous_dna_by_id[1].forward_table)
+        if genetic_code:
+            for codon, amino_acid in genetic_code.items():
+                table[str(codon).upper()] = amino_acid
+
+        protein = []
+        usable_length = len(dna_sequence) - (len(dna_sequence) % 3)
+        for index in range(0, usable_length, 3):
+            codon = dna_sequence[index:index + 3].upper()
+            if codon in table:
+                protein.append(str(table[codon]))
+            elif set(codon) <= set("NRSWKMYHBVD"):
+                # IUPAC one-letter code for an undetermined amino acid.
+                protein.append("X")
+            else:
+                raise DependencyMissingError(
+                    f"Codon '{codon}' is not defined by the loaded genetic code nor by "
+                    "Biopython's standard codon table; translation cannot proceed."
+                )
+        return "".join(protein)
 
     def _genetic_code_table(self):
         """Resolve the genetic code exposed by the loaded module (dict or callable)."""
