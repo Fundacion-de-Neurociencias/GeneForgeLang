@@ -8,6 +8,7 @@ from typing import Any
 
 # Import core functions
 try:
+    from geneforgelang.core.api import execute, infer, parse, validate
 
     def export_evidence_graph(*args: Any, **kwargs: Any) -> dict[str, str]:
         return {"kind": "EvidenceGraph", "version": "gfl.eig.v1"}

@@ -94,4 +94,55 @@ theorem bridge_monotone_add
   rcases h r hr with ⟨ev, hev, hsat⟩
   exact ⟨ev, List.mem_cons_of_mem e hev, hsat⟩
 
+/-
+  Interaction Trajectory Invariants (RFC 003 Addendum: I-INT-1, I-INT-2)
+  - I-INT-1: Static contact projection is not injective on step-indexed
+             interaction trajectories (distinct ordered trajectories may
+             share the exact same static presence projection).
+  - I-INT-2: Metadata-only trajectory annotations (e.g., encoding handles,
+             similarity or entropy scores) never change `bridgeTruthSupport`.
+-/
+
+/-- Abstract symbolic token representing a single interaction event at a step. -/
+abbrev InteractionToken := Nat
+
+/-- Ordered sequence of interaction tokens indexed by transition step `t`. -/
+abbrev InteractionTrajectory := List InteractionToken
+
+/-- Static projection erasing temporal order: keeps only whether a token occurred. -/
+def staticContains (τ : InteractionTrajectory) (tok : InteractionToken) : Bool :=
+  match τ with
+  | [] => false
+  | h :: t => (h == tok) || staticContains t tok
+
+/-- Two trajectories are statically indistinguishable if they expose the same token set. -/
+def staticEquiv (τ₁ τ₂ : InteractionTrajectory) : Prop :=
+  ∀ tok : InteractionToken, staticContains τ₁ tok = staticContains τ₂ tok
+
+/-- I-INT-1 witness: distinct step-ordered trajectories can collapse under static projection. -/
+theorem static_projection_not_injective :
+    ∃ τ₁ τ₂ : InteractionTrajectory, τ₁ ≠ τ₂ ∧ staticEquiv τ₁ τ₂ := by
+  refine ⟨[0, 1], [1, 0], ?_, ?_⟩
+  · decide
+  · intro tok
+    simp [staticContains, Bool.or_comm]
+
+/-- Metadata-only attachment pairing a `ScaleEvidence` record with opaque trajectory metadata. -/
+structure AnnotatedEvidence (α : Type) where
+  evidence : ScaleEvidence
+  metadata : α
+
+/-- Forgetful projection into the semantic evidence layer. -/
+def stripMetadata {α : Type} (ae : AnnotatedEvidence α) : ScaleEvidence :=
+  ae.evidence
+
+/-- I-INT-2: Replacing or adding opaque trajectory metadata leaves `bridgeTruthSupport` invariant. -/
+theorem trajectory_metadata_no_score_promotion {α β : Type}
+    (reqs : List BridgeRequirement)
+    (evs : List ScaleEvidence)
+    (m₁ : α) (m₂ : β) :
+    bridgeTruthSupport reqs (evs.map (fun e => stripMetadata ⟨e, m₁⟩)) =
+    bridgeTruthSupport reqs (evs.map (fun e => stripMetadata ⟨e, m₂⟩)) := by
+  simp [stripMetadata]
+
 end GFLFormal

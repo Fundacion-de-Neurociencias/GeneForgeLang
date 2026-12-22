@@ -27,15 +27,15 @@ from pydantic import BaseModel, Field
 
 # Import GFL components
 try:
-    from gfl.api import (
+    from geneforgelang.core.api import (
         compare_inference_models,
         get_api_info,
         infer_enhanced,
         parse,
         validate,
     )
-    from gfl.enhanced_inference_engine import get_inference_engine
-    from gfl.models.advanced_models import (
+    from geneforgelang.core.enhanced_inference_engine import get_inference_engine
+    from geneforgelang.models.advanced_models import (
         create_genomic_classification_model,
         create_multimodal_genomic_model,
     )
