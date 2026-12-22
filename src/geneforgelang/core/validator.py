@@ -3606,7 +3606,7 @@ class EnhancedSemanticValidator:
 
         # Validate params if present
         if "params" in experiment:
-            self._validate_experiment_params(experiment["params"])
+            self._validate_experiment_params(experiment["params"], experiment_type=experiment.get("type"))
 
         # Check tool-type compatibility
         if "tool" in experiment and "type" in experiment:
@@ -3766,7 +3766,7 @@ class EnhancedSemanticValidator:
             error.add_fix(f"Use one of: {', '.join(valid_types)}")
             error.add_context("valid_types", list(valid_types))
 
-    def _validate_experiment_params(self, params: Any) -> None:
+    def _validate_experiment_params(self, params: Any, experiment_type: str | None = None) -> None:
         """Validate experiment parameters."""
         if not isinstance(params, dict):
             self.result.add_error(
@@ -3815,8 +3815,14 @@ class EnhancedSemanticValidator:
                     error.add_context("expected_type", type_names)
                     continue
 
-            # Core semantics: IUPAC DNA sequence validation
-            if param_name == "sequence" and isinstance(param_value, str):
+            # Core semantics: IUPAC DNA sequence validation for genomic/DNA experiment types only
+            dna_experiment_types = {"gene_editing", "dna_sequencing", "pcr", "crispr", "editing", "sequencing"}
+            if (
+                param_name == "sequence"
+                and isinstance(param_value, str)
+                and isinstance(experiment_type, str)
+                and experiment_type.strip().lower() in dna_experiment_types
+            ):
                 invalid_chars = sorted({ch for ch in param_value.upper() if ch not in iupac_dna})
                 if invalid_chars:
                     self.result.add_error(
