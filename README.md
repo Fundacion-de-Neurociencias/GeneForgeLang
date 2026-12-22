@@ -528,6 +528,7 @@ Today 9 of 36 cases pass and 27 are listed as known failures, because the valida
 | | Single-Cell Immune Regulation (TenK10K) | [`single_cell_immune_regulation_tenk10k.md`](docs/geneforgelang/features/single_cell_immune_regulation_tenk10k.md) |
 | | Tangermeme Cis-Regulatory Logic & Seqlets | [`tangermeme_cis_regulatory_logic.md`](docs/geneforgelang/features/tangermeme_cis_regulatory_logic.md) |
 | **Lakehouse & Big Data** | Bioconductor on Ice (`bioc-on-ice`) Lakehouse | [`bioc_on_ice_lakehouse_reference.md`](docs/geneforgelang/features/bioc_on_ice_lakehouse_reference.md) |
+| **External Workflows** | RNA-seq Module Plugin (`gfl-plugin-rnaseq-splam`) | [`rnaseq_splam_plugin.md`](docs/geneforgelang/features/rnaseq_splam_plugin.md) |
 | **Wet-Lab & Biosecurity** | Autonomous Wet-Lab Protocol Execution (AutoDNA) | [`autonomous_wet_lab_autodna_synergy.md`](docs/geneforgelang/features/autonomous_wet_lab_autodna_synergy.md) |
 | | Verifiable DNA Computation & RLVR Oracles | [`verifiable_dna_computation.md`](docs/geneforgelang/features/verifiable_dna_computation.md) |
 | | Permutation Baseline Gate (`shuffled_control`) | [`permutation_baseline_gate.md`](docs/geneforgelang/features/permutation_baseline_gate.md) |

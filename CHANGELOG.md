@@ -35,6 +35,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - These releases require Python 3.10 or newer, so the pins carry the marker `python_version >= '3.10'`. The core library still installs on Python 3.9; the `web`, `ml` and `dev` extras add these packages only on 3.10+
 
 ### Added
+- **RNA-seq Module Plugin (`gfl-plugin-rnaseq-splam`)**:
+  - Added a satellite plugin that launches an external, containerised Snakemake RNA-seq module through its `run.sh` and returns the paths, SHA-256 and provenance of the outputs declared in `gfl_outputs.json`.
+  - `action` and `target` are mandatory; failed runs and missing or empty declared outputs raise `RnaseqModuleError`. No GFL core module changes.
+  - The module and its Docker image are distributed separately.
 - **Lean 4 Mechanized Semantic Verification (`formal/`)**:
   - Added Mathlib-free Lean 4 (`v4.36.0`) formal verification package (`formal/lakefile.toml`, `formal/lean-toolchain`, `formal/README.md`).
   - Proved Epistemic Product Lattice laws and valid-state subspace closure under `meet` and `join` (`GFLFormal.EpistemicLattice`).

@@ -79,6 +79,13 @@ In accordance with GFL's lightweight core philosophy, domain-specific deep learn
    - **Context-Bound Claims**: Evaluates claims under explicit `ContextState` (species, cell line/tissue, assay type) with full computational `Provenance` (weights hash, attribution method, convergence delta verification).
    - **Entry Point**: `geneforgelang.plugins -> tangermeme = gfl_plugin_tangermeme.plugin:TangermemePlugin`
 
+8. **`gfl-plugin-rnaseq-splam` (External RNA-seq Workflow)**:
+   - **Origin**: Method of Cheng et al., *J. Mol. Neurosci.* 76:9 (2026).
+   - **Role**: Launches a containerised Snakemake module (STAR, Splam, StringTie, edgeR-limma, rMATS-turbo, GO) and returns the paths of its declared outputs.
+   - **Provenance**: Labels a result `computed`, with the module version, only when the run finished and its declared outputs exist.
+   - **Entry Point**: `gfl.plugins -> rnaseq_splam = gfl_plugin_rnaseq_splam.plugin:RnaseqSplamPlugin`
+   - **Details**: [RNA-seq Module Plugin](../features/rnaseq_splam_plugin.md)
+
 ## Getting Started
 
 ### Installing Plugins
