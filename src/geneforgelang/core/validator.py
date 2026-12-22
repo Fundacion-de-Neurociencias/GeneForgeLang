@@ -668,7 +668,16 @@ class EnhancedSemanticValidator:
                 ErrorCodes.SEMANTIC_MISSING_REQUIRED_FIELD,
             ).add_fix("Add 'id: <hypothesis_id>' to hypothesis")
 
-        if "description" in hypothesis_block and not isinstance(hypothesis_block["description"], str):
+        if_clauses = hypothesis_block.get("if")
+        has_apply_edit = isinstance(if_clauses, list) and any(
+            isinstance(item, dict) and "apply_edit" in item for item in if_clauses
+        )
+        if "description" not in hypothesis_block and not has_apply_edit:
+            self.result.add_error(
+                "Hypothesis missing required 'description' field",
+                ErrorCodes.SEMANTIC_MISSING_REQUIRED_FIELD,
+            ).add_fix("Add 'description: <hypothesis_description>' to hypothesis")
+        elif "description" in hypothesis_block and not isinstance(hypothesis_block["description"], str):
             self.result.add_error(
                 "Hypothesis 'description' field must be a string",
                 ErrorCodes.SEMANTIC_INVALID_FIELD_TYPE,

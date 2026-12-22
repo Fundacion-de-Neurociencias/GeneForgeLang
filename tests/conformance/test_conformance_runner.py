@@ -256,7 +256,7 @@ class TestShippedSuite:
 
     def test_known_failures_have_a_reason_and_tracking(self) -> None:
         known = json.loads((SUITE / cf.KNOWN_FAILURES_FILE).read_text(encoding="utf-8"))
-        assert known
+        assert isinstance(known, dict)
         assert all(v["reason"] and v["tracking"] for v in known.values())
 
     def test_runner_does_not_simulate_results(self) -> None:
