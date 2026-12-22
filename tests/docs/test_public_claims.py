@@ -302,10 +302,6 @@ def test_readme_gfl_block_parses_and_validates(block: tuple[int, str, str, str])
 @pytest.mark.parametrize("block", [b for b in README_FENCES if b[1] == "python"], ids=lambda b: f"README.md:{b[0]}")
 def test_readme_python_block_is_honest(block: tuple[int, str, str, str]) -> None:
     line, _, body, before = block
-    if "from geneforgelang import" in body:
-        assert before == DOES_NOT_RUN_MARKER, (
-            f"README.md:{line}: the top-level import does not work yet; precede the block with {DOES_NOT_RUN_MARKER}"
-        )
     if before == PROPOSED_SYNTAX_MARKER:
         return
     for literal in _python_string_literals(body):

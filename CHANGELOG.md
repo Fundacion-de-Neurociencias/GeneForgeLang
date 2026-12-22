@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- **F010 (top-level public API & plugin registry import)**:
+  - `src/geneforgelang/__init__.py` now re-exports `parse`, `validate`, `execute`, and `infer` from `geneforgelang.core.api`.
+  - Fixed `src/geneforgelang/plugins/plugin_registry.py` import from `src.geneforgelang.plugins.base` to `geneforgelang.plugins.base` so plugin registration works from an installed package.
+  - Updated `README.md` Quick Start and `docs/spec/API_CONTRACT.md`, and removed the obsolete F010 guard in `tests/docs/test_public_claims.py`.
+- **Legacy `gfl.*` imports in `web/` and `models/`**:
+  - Replaced stale `gfl.api`, `gfl.enhanced_inference_engine`, `gfl.models.advanced_models`, `gfl.api_server`, and `gfl.web_interface` imports in `src/geneforgelang/web/{server,interface,launcher}.py` and `src/geneforgelang/models/advanced_models.py` with `geneforgelang.*` equivalents.
 - The CI test job installs every first-party `gfl-plugin-*` package (so their entry points are registered) and `numpy`; the tensor-geometry tests skip when `numpy` (an `ml` extra) is absent.
 - `quality.yml`'s GeneForge-independence guard scanned `GeneForgeLang/src/`, a path that does not exist in this repository, so it never checked anything; it now scans `src/geneforgelang/` with the existing references listed explicitly.
 - `gfl-plugin-clawbio` required `geneforgelang>=2.0.0`, a version that does not exist; it now requires `geneforgelang>=1.0.0`.

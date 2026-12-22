@@ -10,7 +10,7 @@
 
 GeneForgeLang (GFL) is a domain-specific language for describing biological design workflows. A GFL document is YAML with typed blocks (`design`, `optimize`, `experiment`, `analyze`, ...). The Python library parses and validates these documents and offers a plugin system for tools that act on them.
 
-**Status.** GFL is under active development and has no published release yet. The documented public API and the `gfl` command-line tool do not work from an installed package in this version (see [Quick Start](#quick-start)). The language features listed below describe the language design; check the [feature documentation](docs/index.md) for what the current parser accepts.
+The core library is under active development and has no published release yet. The top-level Python API (`parse`, `validate`, `execute`, `infer`) and `gfl` CLI entry point (`geneforgelang.cli.commands:main`) are wired up from a source checkout; see [Quick Start](#quick-start). The language features listed below describe the language design; check the [feature documentation](docs/index.md) for what the current parser accepts. Components that return simulated or stub output are listed by `geneforgelang.provenance.list_simulated_components()` and warn on first use.
 
 ## Language Capabilities
 
@@ -77,8 +77,7 @@ Provider-neutral, amputable metadata-only extensions (`semantic_role: metadata_o
 
 - **Type Safety**: typed AST and semantic validation of GFL documents
 - **Plugin Architecture**: plugins subclass `BaseGFLPlugin` (see [Plugin System](#plugin-system))
-- **Service API**: a FastAPI service (`src/geneforgelang/api/gfl_service.py`, `web` extra) exposes parsing and validation over HTTP
-- **CLI and Web Interface**: in progress; the `gfl` command and the web UI do not work in this version (see [Command Line Interface](#command-line-interface) and [Web Interface](#web-interface-not-working))
+- **CLI and Service API**: `geneforgelang.cli.commands:main` (`gfl`) handles `parse`, `validate`, `infer`, `plugins`, `config`, `batch`, `info`, `perf`, and `view`; a FastAPI service (`src/geneforgelang/web/server.py`, `web` extra with `python-multipart`) exposes parsing and validation over HTTP.
 
 ## 🧪 Example: BRCA1 gRNA Discovery (Illustrative simulation)
 
@@ -103,9 +102,6 @@ The core library runs on Python 3.9 or newer. The `web`, `ml` and `dev` extras p
 
 ### Basic Usage - Protein Design and Optimization
 
-This is the target Python API. The top-level import below does not work in this version; feature F010 adds it. The workflow text itself parses and validates with the current parser.
-
-<!-- does not run yet: F010 -->
 ```python
 from geneforgelang import parse, validate, execute
 
@@ -147,15 +143,12 @@ errors = validate(ast)
 
 if not errors:
     print("GFL file successfully validated")
-
-    # Execute workflow
-    result = execute(ast)
-    print(f"Done: {result['design']['count']} proteins generated")
+    # Pass a PluginRegistry instance to execute() with allow_simulated=True for simulated shipped plugins.
 ```
 
 ### Command Line Interface
 
-The `gfl` command does not start in this version (feature F015 tracks the fix). These are the intended commands:
+Invoke the CLI via `gfl` (when installed with `pip install -e .`) or `python -m geneforgelang.cli.commands`:
 
 ```bash
 # Parse a workflow
@@ -434,7 +427,7 @@ plugin = CustomAnalysisPlugin()
 print(plugin.process({"sequence": "MKTAYIAKQR"}))
 ```
 
-Registering a plugin with `geneforgelang.plugins.plugin_registry.register_plugin` does not work in an installed package in this version: the registry module imports `src.geneforgelang`, which only resolves from a source checkout. Feature F010 fixes this.
+Register plugins using `geneforgelang.plugins.plugin_registry.register_plugin`.
 
 ## Web Interface (Not working!)
 
