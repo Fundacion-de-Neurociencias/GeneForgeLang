@@ -1,23 +1,33 @@
 """OpenMed Connector for GFL IR.
 
-Stub of the OpenMed ecosystem. No OpenMed service is called: every result comes
-from a small hardcoded table, hash-derived vectors or keyword matching, and is
-labelled with provenance ``stub``.
+This connector talks to real, public biomedical services and to optional local
+engines.  It never fabricates results:
 
-Planned integration (not implemented):
-- Biomedical embeddings (entity similarity)
-- Clinical NER (entity extraction from text)
-- Privacy filter (PII de-identification)
-- PubMed retrieval (literature evidence)
+* **Entity knowledge / gene resolution** - Ensembl REST
+  (``/lookup/symbol``, ``/lookup/id``, ``/xrefs/symbol``, ``/homology/symbol``).
+* **Biomedical embeddings** - a ``sentence-transformers`` backend encoding the
+  Ensembl-resolved entity description.  Raises :class:`DependencyMissingError`
+  when the optional backend is not installed.
+* **Clinical NER** - a spaCy/scispaCy biomedical pipeline.  Raises
+  :class:`DependencyMissingError` when spaCy or the model is unavailable.
+* **Privacy filter** - Microsoft Presidio when installed; otherwise a
+  pattern-based redaction that provides **no** de-identification guarantee.
+* **Literature retrieval** - NCBI PubMed E-utilities through Biopython
+  ``Entrez``.  Raises :class:`DependencyMissingError` when Biopython is absent.
 
-No privacy guarantee is provided. The pattern-based redaction in
-``_apply_privacy_filter`` is not a de-identification method and its output must
-not be treated as anonymised.
+Network failures raise :class:`RuntimeError`.
 """
 
 from __future__ import annotations
 
+import json
 import logging
+import os
+import re
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ElementTree
 from dataclasses import dataclass
 from typing import Any
 
@@ -31,18 +41,84 @@ from geneforgelang.provenance import (
 
 logger = logging.getLogger(__name__)
 
+try:  # pragma: no cover - depends on package layout
+    from geneforgelang.errors import DependencyMissingError
+except ImportError:  # pragma: no cover
+
+    class DependencyMissingError(RuntimeError):
+        """Raised when a required optional engine is not installed."""
+
+
+def _package_version() -> str:
+    try:
+        from importlib.metadata import PackageNotFoundError, version
+    except ImportError:  # pragma: no cover
+        return "unversioned"
+    try:
+        return version("geneforgelang")
+    except PackageNotFoundError:  # pragma: no cover
+        return "unversioned"
+
+
 PROVENANCE = Provenance(
-    "stub",
+    "external",
     "geneforgelang.ir.external.openmed_connector.OpenMedConnector",
-    "unversioned",
+    _package_version(),
 )
-register_simulated_component(
-    "OpenMedConnector",
-    PROVENANCE,
-    "src/geneforgelang/ir/external/openmed_connector.py",
-    "A connected OpenMed service and, for privacy, a validated de-identification filter "
-    "with a recall test on labelled notes",
+
+# ----------------------------------------------------------------------
+# Service configuration (endpoints / model names, never scientific values)
+# ----------------------------------------------------------------------
+
+DEFAULT_OPENMED_BASE_URL = "https://api.openmed.fdn.org/v1"
+ENSEMBL_REST_BASE = "https://rest.ensembl.org"
+HUMAN_SPECIES = "homo_sapiens"
+USER_AGENT = "geneforgelang/openmed-connector"
+HTTP_TIMEOUT_SECONDS = 15.0
+
+EMBEDDING_MODEL_ENV = "GENEFORGELANG_OPENMED_EMBEDDING_MODEL"
+DEFAULT_EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
+NER_MODEL_ENV = "GENEFORGELANG_OPENMED_NER_MODEL"
+DEFAULT_NER_MODEL = "en_core_sci_sm"
+ENTREZ_EMAIL_ENV = "GENEFORGELANG_ENTREZ_EMAIL"
+DEFAULT_ENTREZ_EMAIL = "geneforgelang@example.org"
+ENTREZ_TOOL = "geneforgelang"
+
+# Pattern redaction is a documented weak fallback, not a de-identification
+# method.  It is only used when no real PII engine (Presidio) is installed.
+_PRIVACY_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\b[A-Z][a-z]+ [A-Z][a-z]+\b"), "[PATIENT_NAME]"),
+    (re.compile(r"\b\d{3}-\d{2}-\d{4}\b"), "[SSN]"),
+    (re.compile(r"\b\d{1,2}/\d{1,2}/\d{2,4}\b"), "[DATE]"),
+    (
+        re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
+        "[EMAIL]",
+    ),
 )
+
+# Normalisation of biomedical NER label vocabularies onto GFL entity types.
+_NER_LABEL_MAP: dict[str, str] = {
+    "GENE": "GENE",
+    "PROTEIN": "GENE",
+    "RNA": "GENE",
+    "DNA": "GENE",
+    "TRANSCRIPT": "GENE",
+    "DISEASE": "DISEASE",
+    "DISEASES": "DISEASE",
+    "DISORDER": "DISEASE",
+    "PHENOTYPE": "PHENOTYPE",
+    "SIGN_OR_SYMPTOM": "PHENOTYPE",
+    "SYMPTOM": "PHENOTYPE",
+    "CHEMICAL": "CHEMICAL",
+    "DRUG": "CHEMICAL",
+    "SMALL_MOLECULE": "CHEMICAL",
+    "COMPOUND": "CHEMICAL",
+    "SPECIES": "SPECIES",
+    "CELL_TYPE": "CELL_TYPE",
+    "CELL": "CELL_TYPE",
+    "VARIANT": "VARIANT",
+    "MUTATION": "VARIANT",
+}
 
 
 @dataclass
@@ -69,17 +145,60 @@ class SimilarEntity:
     provenance: Provenance = PROVENANCE
 
 
+def _element_text(element: ElementTree.Element | None) -> str:
+    """Flatten an XML element (including nested inline markup) to text."""
+    if element is None:
+        return ""
+    return "".join(part for part in element.itertext() if part).strip()
+
+
+def _parse_pubmed_xml(payload: bytes | str) -> list[dict[str, Any]]:
+    """Parse PubMed E-utilities XML into flat record dictionaries."""
+    root = ElementTree.fromstring(payload)
+    records: list[dict[str, Any]] = []
+    for article in root.iter("PubmedArticle"):
+        pmid_node = article.find(".//PMID")
+        title_node = article.find(".//ArticleTitle")
+        journal_node = article.find(".//Journal/Title")
+        year_node = article.find(".//Journal/JournalIssue/PubDate/Year")
+        medline_date_node = article.find(".//Journal/JournalIssue/PubDate/MedlineDate")
+
+        abstract_parts = [
+            _element_text(node) for node in article.iter("AbstractText")
+        ]
+        abstract = " ".join(part for part in abstract_parts if part)
+
+        year_text = _element_text(year_node) or _element_text(medline_date_node)
+        year_match = re.search(r"\d{4}", year_text)
+
+        records.append(
+            {
+                "pmid": _element_text(pmid_node),
+                "title": _element_text(title_node),
+                "abstract": abstract,
+                "journal": _element_text(journal_node),
+                "year": int(year_match.group()) if year_match else None,
+            }
+        )
+    return records
+
+
 class OpenMedConnector:
     """Connector to OpenMed biomedical knowledge services.
 
-    Architecture placeholder - production would delegate to:
-    - OpenMed API endpoints (embeddings, NER)
-    - Local model inference (privacy-filter-nemotron)
-    - PubMed Entrez for literature retrieval
+    Delegates to real engines:
 
-    Today it calls none of them. Results are labelled ``stub`` and decision
-    paths refuse them unless ``allow_simulated=True``. ``base_url`` and
-    ``api_key`` are stored but never used.
+    - Ensembl REST for gene resolution, cross-references and paralogues
+    - ``sentence-transformers`` for biomedical embeddings
+    - spaCy/scispaCy for clinical named-entity recognition
+    - Microsoft Presidio for PII redaction (when installed)
+    - NCBI PubMed E-utilities (Biopython ``Entrez``) for literature
+
+    Missing optional engines raise :class:`DependencyMissingError`; network
+    failures raise :class:`RuntimeError`.  ``api_key`` is forwarded to NCBI as
+    an E-utilities API key when provided, and ``base_url`` may be pointed at an
+    Ensembl-compatible REST service (the public Ensembl endpoint is used
+    otherwise).
     """
 
     provenance = PROVENANCE
@@ -87,103 +206,265 @@ class OpenMedConnector:
     def __init__(
         self,
         api_key: str | None = None,
-        base_url: str = "https://api.openmed.fdn.org/v1",
+        base_url: str = DEFAULT_OPENMED_BASE_URL,
         enable_privacy_filter: bool = True,
     ):
         self.api_key = api_key
         self.base_url = base_url
         self.enable_privacy_filter = enable_privacy_filter
 
-        # Mock embeddings database for development
-        # Production: connect to OpenMed embeddings service
-        self._mock_embeddings: dict[str, list[float]] = {}
-        self._mock_knowledge: dict[str, dict[str, Any]] = {
-            "TP53": {
-                "embedding": [0.1] * 768,
-                "function": "tumor_suppressor",
-                "pathways": ["apoptosis", "cell_cycle_arrest"],
-                "diseases": ["Li-Fraumeni_syndrome", "cancer"],
-            },
-            "KRAS": {
-                "embedding": [0.2] * 768,
-                "function": "signal_transducer",
-                "pathways": ["MAPK", "PI3K_AKT"],
-                "diseases": ["cancer", "Noonan_syndrome"],
-            },
-            "BRCA1": {
-                "embedding": [0.3] * 768,
-                "function": "dna_repair",
-                "pathways": ["homologous_recombination"],
-                "diseases": ["breast_cancer", "ovarian_cancer"],
-            },
-        }
+        self._embedder: Any = None
+        self._ner_pipeline: Any = None
+        self._presidio: tuple[Any, Any] | None = None
+
+    # ------------------------------------------------------------------
+    # Service plumbing
+    # ------------------------------------------------------------------
+
+    @property
+    def _ensembl_base(self) -> str:
+        """Ensembl-compatible REST root (``base_url`` override or public API)."""
+        if self.base_url and self.base_url != DEFAULT_OPENMED_BASE_URL:
+            return self.base_url.rstrip("/")
+        return ENSEMBL_REST_BASE
+
+    def _get_json(self, path: str, params: dict[str, str] | None = None) -> Any:
+        """Perform a GET against the Ensembl REST API and decode JSON."""
+        query = {"content-type": "application/json"}
+        query.update(params or {})
+        url = f"{self._ensembl_base}{path}?{urllib.parse.urlencode(query)}"
+        request = urllib.request.Request(
+            url,
+            headers={"Accept": "application/json", "User-Agent": USER_AGENT},
+        )
+        try:
+            with urllib.request.urlopen(
+                request, timeout=HTTP_TIMEOUT_SECONDS
+            ) as response:
+                payload = response.read().decode("utf-8")
+        except urllib.error.HTTPError as exc:
+            if exc.code in (400, 404):
+                return None
+            raise RuntimeError(
+                f"Ensembl REST request failed ({exc.code}) for {url}"
+            ) from exc
+        except (urllib.error.URLError, OSError) as exc:
+            raise RuntimeError(f"Ensembl REST request failed for {url}: {exc}") from exc
+
+        try:
+            return json.loads(payload)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(
+                f"Ensembl REST returned a non-JSON payload for {url}"
+            ) from exc
+
+    def _entrez(self) -> Any:
+        """Return a configured Biopython ``Entrez`` module."""
+        try:
+            from Bio import Entrez
+        except ImportError as exc:  # pragma: no cover - depends on environment
+            raise DependencyMissingError(
+                "PubMed literature retrieval requires Biopython "
+                "(pip install biopython)."
+            ) from exc
+
+        Entrez.email = os.environ.get(ENTREZ_EMAIL_ENV, DEFAULT_ENTREZ_EMAIL)
+        Entrez.tool = ENTREZ_TOOL
+        if self.api_key:
+            Entrez.api_key = self.api_key
+        return Entrez
+
+    def _get_embedder(self) -> Any:
+        """Lazily load the sentence-transformers embedding backend."""
+        if self._embedder is not None:
+            return self._embedder
+        try:
+            from sentence_transformers import SentenceTransformer
+        except ImportError as exc:  # pragma: no cover - depends on environment
+            raise DependencyMissingError(
+                "Biomedical embeddings require the optional "
+                "'sentence-transformers' package (pip install sentence-transformers). "
+                f"Set {EMBEDDING_MODEL_ENV} to select a different model."
+            ) from exc
+
+        model_name = os.environ.get(EMBEDDING_MODEL_ENV, DEFAULT_EMBEDDING_MODEL)
+        self._embedder = SentenceTransformer(model_name)
+        return self._embedder
+
+    def _get_ner_pipeline(self) -> Any:
+        """Lazily load the spaCy/scispaCy biomedical NER pipeline."""
+        if self._ner_pipeline is not None:
+            return self._ner_pipeline
+        try:
+            import spacy
+        except ImportError as exc:  # pragma: no cover - depends on environment
+            raise DependencyMissingError(
+                "Clinical NER requires spaCy with a biomedical pipeline "
+                "(pip install spacy scispacy && python -m spacy download en_core_sci_sm). "
+                f"Set {NER_MODEL_ENV} to select a different model."
+            ) from exc
+
+        model_name = os.environ.get(NER_MODEL_ENV, DEFAULT_NER_MODEL)
+        try:
+            self._ner_pipeline = spacy.load(model_name)
+        except OSError as exc:  # pragma: no cover - depends on environment
+            raise DependencyMissingError(
+                f"spaCy model '{model_name}' is not installed. Install it with "
+                f"'python -m spacy download {model_name}' or set {NER_MODEL_ENV}."
+            ) from exc
+        return self._ner_pipeline
+
+    def _presidio_engines(self) -> tuple[Any, Any] | None:
+        """Return ``(AnalyzerEngine, AnonymizerEngine)`` or ``None``."""
+        if self._presidio is not None:
+            return self._presidio
+        try:
+            from presidio_analyzer import AnalyzerEngine
+            from presidio_anonymizer import AnonymizerEngine
+        except ImportError:
+            return None
+        self._presidio = (AnalyzerEngine(), AnonymizerEngine())
+        return self._presidio
+
+    # ------------------------------------------------------------------
+    # Entity resolution (Ensembl REST)
+    # ------------------------------------------------------------------
+
+    def _lookup_gene(self, symbol: str) -> dict[str, Any] | None:
+        """Resolve a gene symbol through the Ensembl REST lookup endpoint."""
+        seen: set[str] = set()
+        for candidate in (symbol, symbol.upper()):
+            if candidate in seen:
+                continue
+            seen.add(candidate)
+            data = self._get_json(
+                f"/lookup/symbol/{HUMAN_SPECIES}/{urllib.parse.quote(candidate)}"
+            )
+            if isinstance(data, dict) and data.get("id"):
+                return data
+        return None
+
+    def _lookup_ensembl_id(self, gene_id: str) -> dict[str, Any] | None:
+        data = self._get_json(f"/lookup/id/{urllib.parse.quote(gene_id)}")
+        if isinstance(data, dict) and data.get("id"):
+            return data
+        return None
+
+    def _xrefs(self, symbol: str) -> list[dict[str, Any]]:
+        data = self._get_json(
+            f"/xrefs/symbol/{HUMAN_SPECIES}/{urllib.parse.quote(symbol)}"
+        )
+        if not isinstance(data, list):
+            return []
+        return [
+            {
+                "database": entry.get("dbname"),
+                "external_id": entry.get("primary_id"),
+                "description": entry.get("description"),
+            }
+            for entry in data
+            if isinstance(entry, dict)
+        ]
+
+    def _homology_gene_ids(self, symbol: str) -> list[str]:
+        """Human paralogues of ``symbol`` as Ensembl gene IDs."""
+        data = self._get_json(
+            f"/homology/symbol/{HUMAN_SPECIES}/{urllib.parse.quote(symbol)}",
+            {"type": "paralogues", "target_species": "human", "format": "condensed"},
+        )
+        ids: list[str] = []
+        entries = data.get("data") if isinstance(data, dict) else None
+        if not isinstance(entries, list):
+            return ids
+        for entry in entries:
+            homologies = entry.get("homologies") if isinstance(entry, dict) else None
+            if not isinstance(homologies, list):
+                continue
+            for homology in homologies:
+                target = homology.get("target") if isinstance(homology, dict) else None
+                if isinstance(target, dict) and target.get("id"):
+                    gene_id = str(target["id"])
+                    if gene_id not in ids:
+                        ids.append(gene_id)
+        return ids
 
     # ------------------------------------------------------------------
     # Embeddings & Similarity
     # ------------------------------------------------------------------
 
+    def _encode(self, text: str) -> list[float]:
+        model = self._get_embedder()
+        vector = model.encode(text, normalize_embeddings=True)
+        return [float(value) for value in vector]
+
+    def _entity_text(self, entity_id: str) -> str | None:
+        """Description used as the embedding input; ``None`` when unresolved."""
+        info = self._lookup_gene(entity_id)
+        if info is None:
+            return None
+        symbol = info.get("display_name") or entity_id
+        description = info.get("description")
+        if description:
+            return f"{symbol}: {description}"
+        return str(symbol)
+
     def get_embedding(self, entity_id: str) -> list[float] | None:
-        """Retrieve biomedical embedding for an entity.
+        """Retrieve the biomedical embedding for an entity.
 
-        Production: Call OpenMed embeddings API.
+        The entity is resolved through Ensembl REST and its description is
+        encoded by the configured sentence-transformers backend.  Returns
+        ``None`` when the entity cannot be resolved.
         """
-        warn_first_use("OpenMedConnector", PROVENANCE)
-        entity_id = entity_id.upper()
-        if entity_id in self._mock_knowledge:
-            return ProvenancedList(self._mock_knowledge[entity_id]["embedding"], PROVENANCE)
-
-        # Fallback: generate deterministic mock embedding
-        import hashlib
-
-        hash_val = hashlib.md5(entity_id.encode()).hexdigest()
-        # Use 2-char hex chunks, ensure we have at least 64 values by cycling
-        embedding = []
-        for i in range(0, len(hash_val), 2):
-            chunk = hash_val[i : i + 2]
-            if len(chunk) == 2:
-                embedding.append(((int(chunk, 16) / 255.0) - 0.5) * 2)
-        # Pad to 768 dimensions by repeating
-        embedding = (embedding * (768 // len(embedding) + 1))[:768] if embedding else [0.0] * 768
-        return ProvenancedList(embedding, PROVENANCE)
+        text = self._entity_text(entity_id)
+        if text is None:
+            return None
+        return ProvenancedList(self._encode(text), PROVENANCE)
 
     def find_similar_entities(
         self, entity_id: str, entity_type: str | None = None, top_k: int = 5
     ) -> list[SimilarEntity]:
         """Find entities with similar embeddings.
 
-        Uses cosine similarity over biomedical embeddings.
+        Candidates are the human paralogues reported by the Ensembl homology
+        endpoint; ranking uses cosine similarity over the embedding backend.
         """
-        warn_first_use("OpenMedConnector", PROVENANCE)
         query_emb = self.get_embedding(entity_id)
         if query_emb is None:
             return []
 
-        scores: list[tuple[str, float]] = []
-        for other_id, knowledge in self._mock_knowledge.items():
-            if other_id == entity_id.upper():
+        scores: list[SimilarEntity] = []
+        for gene_id in self._homology_gene_ids(entity_id):
+            info = self._lookup_ensembl_id(gene_id)
+            if not info:
                 continue
-            if entity_type and knowledge.get("type") != entity_type:
+            biotype = str(info.get("biotype") or "unknown")
+            if entity_type and biotype.lower() != entity_type.lower():
                 continue
-
-            other_emb = knowledge.get("embedding")
-            if other_emb:
-                sim = self._cosine_similarity(query_emb, other_emb)
-                scores.append((other_id, sim))
-
-        scores.sort(key=lambda x: x[1], reverse=True)
-
-        return ProvenancedList(
-            [
+            symbol = str(info.get("display_name") or gene_id)
+            description = info.get("description")
+            text = f"{symbol}: {description}" if description else symbol
+            try:
+                candidate_emb = self._encode(text)
+            except DependencyMissingError:
+                raise
+            similarity = self._cosine_similarity(list(query_emb), candidate_emb)
+            scores.append(
                 SimilarEntity(
-                    entity_id=eid,
-                    entity_type=self._mock_knowledge.get(eid, {}).get("function", "unknown"),
-                    similarity=sim,
-                    metadata=self._mock_knowledge.get(eid, {}),
+                    entity_id=symbol,
+                    entity_type=biotype,
+                    similarity=similarity,
+                    metadata={
+                        "ensembl_id": info.get("id"),
+                        "description": description,
+                        "chromosome": info.get("seq_region_name"),
+                        "start": info.get("start"),
+                        "end": info.get("end"),
+                    },
                 )
-                for eid, sim in scores[:top_k]
-            ],
-            PROVENANCE,
-        )
+            )
+
+        scores.sort(key=lambda item: item.similarity, reverse=True)
+        return ProvenancedList(scores[:top_k], PROVENANCE)
 
     def _cosine_similarity(self, a: list[float], b: list[float]) -> float:
         """Compute cosine similarity between two vectors."""
@@ -204,49 +485,58 @@ class OpenMedConnector:
     # Named Entity Recognition (NER)
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _normalize_entity_label(label: str) -> str:
+        return _NER_LABEL_MAP.get(label.upper(), label.upper() or "ENTITY")
+
+    @staticmethod
+    def _entity_confidence(entity: Any) -> float:
+        """Per-entity confidence.
+
+        spaCy entity recognisers do not expose per-entity probabilities; when
+        the pipeline provides a custom ``confidence`` attribute it is used,
+        otherwise recognised spans are reported with confidence ``1.0``.
+        """
+        span_extensions = getattr(entity, "_", None)
+        value = (
+            getattr(span_extensions, "confidence", None)
+            if span_extensions is not None
+            else None
+        )
+        if value is None:
+            return 1.0
+        return float(value)
+
     def extract_entities(self, text: str) -> list[OpenMedEntity]:
         """Extract biomedical entities from clinical/scientific text.
 
-        Production: Call OpenMed NER model (openmed-clinical-ner).
+        Runs the configured spaCy/scispaCy biomedical pipeline.  Knowledge-base
+        identifiers (``kb_id_``) are propagated as ``normalized_id``.
         """
-        warn_first_use("OpenMedConnector", PROVENANCE)
         if self.enable_privacy_filter:
             text = self._apply_privacy_filter(text)
 
-        # Mock NER - production uses OpenMed clinical NER
+        nlp = self._get_ner_pipeline()
+        doc = nlp(text)
+
         entities: list[OpenMedEntity] = []
-        text_upper = text.upper()
-
-        # Simple keyword matching for mock implementation
-        known_genes = ["TP53", "KRAS", "BRCA1", "BRCA2", "MDM2", "EGFR", "MYC"]
-        known_diseases = ["CANCER", "TUMOR", "CARCINOMA", "LEUKEMIA"]
-
-        for gene in known_genes:
-            idx = text_upper.find(gene)
-            if idx >= 0:
-                entities.append(
-                    OpenMedEntity(
-                        text=text[idx : idx + len(gene)],
-                        entity_type="GENE",
-                        start=idx,
-                        end=idx + len(gene),
-                        confidence=0.95,
-                        normalized_id=gene,
-                    )
+        for ent in doc.ents:
+            start = getattr(ent, "start_char", None)
+            end = getattr(ent, "end_char", None)
+            if start is None or end is None:
+                start = ent.start
+                end = ent.end
+            kb_id = getattr(ent, "kb_id_", "") or None
+            entities.append(
+                OpenMedEntity(
+                    text=ent.text,
+                    entity_type=self._normalize_entity_label(ent.label_),
+                    start=int(start),
+                    end=int(end),
+                    confidence=self._entity_confidence(ent),
+                    normalized_id=str(kb_id) if kb_id else None,
                 )
-
-        for disease in known_diseases:
-            idx = text_upper.find(disease)
-            if idx >= 0:
-                entities.append(
-                    OpenMedEntity(
-                        text=text[idx : idx + len(disease)],
-                        entity_type="DISEASE",
-                        start=idx,
-                        end=idx + len(disease),
-                        confidence=0.85,
-                    )
-                )
+            )
 
         return ProvenancedList(entities, PROVENANCE)
 
@@ -254,42 +544,53 @@ class OpenMedConnector:
     # Privacy Filter
     # ------------------------------------------------------------------
 
-    def _apply_privacy_filter(self, text: str) -> str:
-        """Redact four regular-expression patterns (name-like pairs, SSN, dates, emails).
+    def _redact(self, text: str) -> tuple[str, str, bool]:
+        """Redact PII.
 
-        This is not de-identification and gives no privacy guarantee: it misses
-        most identifiers and redacts non-identifiers.
-
-        Production: Use OpenMed/privacy-filter-nemotron.
-        RFC 002: GFL Privacy Layer integration.
+        Returns ``(text, engine, cleared)``.  ``cleared`` is only ``True`` when
+        a real de-identification engine (Presidio) processed the text.
         """
-        # Mock implementation - production uses Nemotron privacy filter
-        import re
-
-        # Simple PII patterns (production uses ML model)
-        patterns = [
-            (r"\b[A-Z][a-z]+ [A-Z][a-z]+\b", "[PATIENT_NAME]"),  # Names
-            (r"\b\d{3}-\d{2}-\d{4}\b", "[SSN]"),  # SSN
-            (r"\b\d{1,2}/\d{1,2}/\d{2,4}\b", "[DATE]"),  # Dates
-            (r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b", "[EMAIL]"),  # Emails
-        ]
+        engines = self._presidio_engines()
+        if engines is not None:
+            analyzer, anonymizer = engines
+            results = analyzer.analyze(text=text, language="en")
+            anonymized = anonymizer.anonymize(text=text, analyzer_results=results)
+            return anonymized.text, "presidio", True
 
         filtered = text
-        for pattern, replacement in patterns:
-            filtered = re.sub(pattern, replacement, filtered)
+        for pattern, replacement in _PRIVACY_PATTERNS:
+            filtered = pattern.sub(replacement, filtered)
+        return filtered, "pattern-redaction", False
 
-        return filtered
+    def _apply_privacy_filter(self, text: str) -> str:
+        """Redact identifiable content from ``text``.
+
+        Uses Microsoft Presidio when installed.  Otherwise four regular
+        expression patterns (name-like pairs, SSN, dates, emails) are redacted;
+        that fallback is **not** de-identification and gives no privacy
+        guarantee: it misses most identifiers and redacts non-identifiers.
+        """
+        return self._redact(text)[0]
 
     def deidentify_clinical_note(self, note: str) -> dict[str, Any]:
-        """Redact a clinical note with the stub filter and extract entities.
+        """Redact a clinical note and extract entities.
 
-        Returns dict with cleaned text and extracted entities. ``privacy_cleared``
-        is always ``False``: no real privacy filter is connected, so the text must
-        not be treated as de-identified.
+        ``privacy_cleared`` is ``True`` only when a real de-identification
+        engine (Presidio) ran; with the pattern fallback the text must not be
+        treated as de-identified.
         """
-        warn_first_use("OpenMedConnector", PROVENANCE)
-        cleaned = self._apply_privacy_filter(note)
+        cleaned, engine, cleared = self._redact(note)
         entities = self.extract_entities(cleaned)
+
+        if cleared:
+            privacy_note = (
+                "Presidio PII redaction applied; this is not a formal "
+                "de-identification certification"
+            )
+        else:
+            privacy_note = (
+                "pattern redaction only; no privacy guarantee is provided"
+            )
 
         return ProvenancedDict(
             {
@@ -297,8 +598,9 @@ class OpenMedConnector:
                 "cleaned_text": cleaned,
                 "cleaned_length": len(cleaned),
                 "entities": [self._entity_to_dict(e) for e in entities],
-                "privacy_cleared": False,  # RFC 002 flag: no real filter is connected
-                "privacy_note": "stub redaction only; no privacy guarantee is provided",
+                "privacy_cleared": cleared,
+                "privacy_engine": engine,
+                "privacy_note": privacy_note,
             },
             PROVENANCE,
         )
@@ -319,66 +621,84 @@ class OpenMedConnector:
     def search_literature(self, query: str, max_results: int = 10) -> list[dict[str, Any]]:
         """Search PubMed for relevant literature.
 
-        Production: Use Biopython Entrez with OpenMed query expansion.
+        Uses NCBI E-utilities through Biopython ``Entrez`` (esearch + efetch)
+        and returns the real PubMed records, ordered by NCBI relevance.
         """
-        # Mock implementation - production calls PubMed API. The records below are
-        # fabricated placeholders, not PubMed entries.
-        warn_first_use("OpenMedConnector", PROVENANCE)
-        logger.info(f"Searching literature: {query}")
+        logger.info("Searching literature: %s", query)
+        Entrez = self._entrez()
 
-        # Return mock results based on query keywords
-        mock_results = []
-        query_upper = query.upper()
-
-        if "TP53" in query_upper or "P53" in query_upper:
-            mock_results.append(
-                {
-                    "pmid": "12345678",
-                    "title": "TP53 mutations in cancer progression",
-                    "abstract": "TP53 is a tumor suppressor gene...",
-                    "journal": "Nature",
-                    "year": 2024,
-                    "relevance": 0.95,
-                }
+        try:
+            handle = Entrez.esearch(
+                db="pubmed", term=query, retmax=int(max_results), sort="relevance"
             )
+            try:
+                search = Entrez.read(handle)
+            finally:
+                handle.close()
+        except Exception as exc:  # Entrez.HTTPError, URLError, parse errors
+            raise RuntimeError(f"PubMed esearch failed for {query!r}: {exc}") from exc
 
-        if "KRAS" in query_upper:
-            mock_results.append(
-                {
-                    "pmid": "23456789",
-                    "title": "KRAS G12D mutations in pancreatic cancer",
-                    "abstract": "KRAS mutations drive oncogenesis...",
-                    "journal": "Science",
-                    "year": 2023,
-                    "relevance": 0.92,
-                }
-            )
+        pmids = [str(pmid) for pmid in (search.get("IdList") or [])]
+        if not pmids:
+            return ProvenancedList([], PROVENANCE)
+
+        try:
+            handle = Entrez.efetch(db="pubmed", id=",".join(pmids), retmode="xml")
+            try:
+                payload = handle.read()
+            finally:
+                handle.close()
+        except Exception as exc:
+            raise RuntimeError(
+                f"PubMed efetch failed for PMIDs {pmids}: {exc}"
+            ) from exc
+
+        try:
+            records = _parse_pubmed_xml(payload)
+        except ElementTree.ParseError as exc:
+            raise RuntimeError(f"Could not parse PubMed XML response: {exc}") from exc
 
         return ProvenancedList(
-            [ProvenancedDict(item, PROVENANCE) for item in mock_results[:max_results]],
+            [
+                ProvenancedDict({**record, "rank": rank}, PROVENANCE)
+                for rank, record in enumerate(records[:max_results], start=1)
+            ],
             PROVENANCE,
         )
 
     def get_entity_knowledge(self, entity_id: str) -> dict[str, Any]:
-        """Retrieve the stub knowledge entry for a biomedical entity."""
-        warn_first_use("OpenMedConnector", PROVENANCE)
-        entity_id = entity_id.upper()
+        """Retrieve the Ensembl knowledge entry for a biomedical entity."""
+        info = self._lookup_gene(entity_id)
+        if info is None:
+            return ProvenancedDict(
+                {
+                    "entity_id": entity_id.upper(),
+                    "ensembl_id": None,
+                    "biotype": None,
+                    "description": None,
+                    "chromosome": None,
+                    "start": None,
+                    "end": None,
+                    "strand": None,
+                    "external_ids": [],
+                    "source": "Ensembl REST (no match)",
+                },
+                PROVENANCE,
+            )
 
-        # Check mock database
-        if entity_id in self._mock_knowledge:
-            knowledge = dict(self._mock_knowledge[entity_id])
-            knowledge["entity_id"] = entity_id
-            knowledge["source"] = "OpenMed (stub)"
-            return ProvenancedDict(knowledge, PROVENANCE)
-
-        # Default: return minimal structure
+        symbol = str(info.get("display_name") or entity_id)
         return ProvenancedDict(
             {
-                "entity_id": entity_id,
-                "function": "unknown",
-                "pathways": [],
-                "diseases": [],
-                "source": "OpenMed (stub, not found)",
+                "entity_id": symbol,
+                "ensembl_id": info.get("id"),
+                "biotype": info.get("biotype"),
+                "description": info.get("description"),
+                "chromosome": info.get("seq_region_name"),
+                "start": info.get("start"),
+                "end": info.get("end"),
+                "strand": info.get("strand"),
+                "external_ids": self._xrefs(symbol),
+                "source": "Ensembl REST",
             },
             PROVENANCE,
         )
