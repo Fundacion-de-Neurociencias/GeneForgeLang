@@ -331,6 +331,14 @@
     "ErrorCodes": {
       "bases": [],
       "members": {
+        "AMBIGUOUS_TARGET": {
+          "kind": "constant",
+          "value": "AMBIGUOUS_TARGET"
+        },
+        "INVALID_SEQUENCE": {
+          "kind": "constant",
+          "value": "INVALID_SEQUENCE"
+        },
         "PERFORMANCE_INEFFICIENT_OPERATION": {
           "kind": "constant",
           "value": "PERFORMANCE002"
@@ -462,6 +470,10 @@
         "TYPE_MISSING_TYPE_INFO": {
           "kind": "constant",
           "value": "TYPE002"
+        },
+        "VIABILITY_VIOLATION": {
+          "kind": "constant",
+          "value": "VIABILITY_VIOLATION"
         }
       },
       "module": "geneforgelang.core.errors"
@@ -563,7 +575,7 @@
       "module": "geneforgelang.provenance"
     }
   },
-  "contract_version": "1.2.0",
+  "contract_version": "1.3.0",
   "functions": {
     "compare_inference_models": {
       "evidence": {

@@ -97,7 +97,12 @@ class EnhancedValidationError:
 
     def __post_init__(self):
         """Validate error after initialization."""
-        if not self.code.startswith(self.category.value.upper()):
+        _explicit_codes = {
+            "INVALID_SEQUENCE",
+            "VIABILITY_VIOLATION",
+            "AMBIGUOUS_TARGET",
+        }
+        if self.code not in _explicit_codes and not self.code.startswith(self.category.value.upper()):
             # Auto-prefix with category if needed
             self.code = f"{self.category.value.upper()}{self.code}"
 
@@ -409,6 +414,11 @@ class ErrorCodes:
     # Performance warnings (PERFORMANCE001-PERFORMANCE099)
     PERFORMANCE_LARGE_DATASET = "PERFORMANCE001"
     PERFORMANCE_INEFFICIENT_OPERATION = "PERFORMANCE002"
+
+    # Core biological invariant codes
+    INVALID_SEQUENCE = "INVALID_SEQUENCE"
+    VIABILITY_VIOLATION = "VIABILITY_VIOLATION"
+    AMBIGUOUS_TARGET = "AMBIGUOUS_TARGET"
 
     # Security issues (SECURITY001-SECURITY099)
     SECURITY_UNSAFE_OPERATION = "SECURITY001"

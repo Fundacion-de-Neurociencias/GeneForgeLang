@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The CI Ruff gate runs `ruff check .` instead of `ruff check . --fix`, so fixable findings fail the build instead of being fixed silently in the runner.
 
 ### Changed
+- Contract 1.3.0: added core semantic error codes `INVALID_SEQUENCE`, `VIABILITY_VIOLATION`, and `AMBIGUOUS_TARGET` to `ErrorCodes`.
 - Contract 1.2.0: exposed geometric primitives (pairwise distances, contact maps, backbone frames, rigid transformations) with computed evidence labels.
 - Contract 1.1.0: provenance contract for simulated output:
   - New `geneforgelang.provenance` module: `Provenance` (`kind` of `measured`, `computed`, `simulated` or `stub`, plus `source` and `version`), `SimulatedComponentWarning`, `SimulatedInputError` and `list_simulated_components()`
@@ -41,6 +42,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - These releases require Python 3.10 or newer, so the pins carry the marker `python_version >= '3.10'`. The core library still installs on Python 3.9; the `web`, `ml` and `dev` extras add these packages only on 3.10+
 
 ### Added
+- **Core semantics & v1.2.0 conformance rules (`9/36 → 14/36`)**:
+  - Added core semantic error codes `INVALID_SEQUENCE`, `VIABILITY_VIOLATION`, and `AMBIGUOUS_TARGET` in `src/geneforgelang/core/errors.py` (preserved unprefixed).
+  - Validated `experiment.params.sequence` against IUPAC DNA alphabet (`INVALID_SEQUENCE`), knockouts targeting `ESSENTIAL` genes declared in `context.invariants` (`VIABILITY_VIOLATION`), and un-disambiguated multi-copy repeat locus families (`AMBIGUOUS_TARGET`).
+  - Accepted v1.2.0 pathway gene lists, `analyze.tool` (with `params`), and `experiment.validates_hypothesis` without mandatory `type`.
+  - Removed the 5 newly passing cases from `tests/conformance_suite/known_failures.json` and added unit tests in `tests/unit/test_core_semantics_validation.py`.
 - **Interaction Trajectory Evidence Extension & RFC 003 Addendum (`I-INT-1`, `I-INT-2`)**:
   - Extended `docs/rfc/003-multiscale-context-feedback-and-purpose-bound-evidence.md` so step-indexed `at` and `ContextState` explicitly cover `INTERACTS` trajectories at `ATOMIC`/`MOLECULAR`, adding invariants `I-INT-1` (non-collapsing dynamic equivalence) and `I-INT-2` (non-promotion of trajectory metadata).
   - Proved `static_projection_not_injective` and `trajectory_metadata_no_score_promotion` in `formal/GFLFormal/MultiscaleRFC003.lean`.
