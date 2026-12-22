@@ -44,10 +44,17 @@ class VariantSimulationPlugin:
         self.simulate_variant_effect_module = self._load_module()
 
     def _load_module(self):
-        # Ruta al archivo simulate_variant_effect.py
-        module_path = os.path.join(
-            os.path.dirname(os.path.dirname(os.path.dirname(__file__))),
-            "simulate_variant_effect.py",
+        # Rutas candidatas al archivo simulate_variant_effect.py
+        package_root = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
+        candidates = [
+            os.path.join(package_root, "simulate_variant_effect.py"),
+            os.path.join(os.path.dirname(package_root), "simulate_variant_effect.py"),
+            os.path.join(os.path.dirname(os.path.dirname(__file__)), "simulate_variant_effect.py"),
+        ]
+
+        module_path = next(
+            (path for path in candidates if os.path.exists(path)),
+            candidates[0],
         )
 
         if not os.path.exists(module_path):
@@ -157,6 +164,15 @@ class VariantSimulationPlugin:
         """Translate using the repository genetic code, falling back to Biopython."""
         genetic_code = self._genetic_code_table()
         if genetic_code:
+            translate = getattr(self.simulate_variant_effect_module, "translate_dna", None)
+            if callable(translate):
+                try:
+                    protein = translate(dna_sequence, genetic_code)
+                except TypeError:
+                    protein = None
+                if protein:
+                    return str(protein)
+
             protein = []
             usable_length = len(dna_sequence) - (len(dna_sequence) % 3)
             for index in range(0, usable_length, 3):
@@ -169,8 +185,8 @@ class VariantSimulationPlugin:
                     protein.append("?")
             return "".join(protein)
 
-        bio = self._require_biopython()
-        return str(bio.Seq(dna_sequence).translate())
+        bio_seq = self._require_biopython()
+        return str(bio_seq(dna_sequence).translate())
 
     def _genetic_code_table(self):
         """Resolve the genetic code exposed by the loaded module (dict or callable)."""
@@ -209,7 +225,7 @@ class VariantSimulationPlugin:
     @staticmethod
     def _require_biopython():
         try:
-            from Bio import Seq
+            from Bio.Seq import Seq
         except ImportError as exc:  # pragma: no cover - depends on environment
             raise DependencyMissingError(
                 "Biopython ('Bio') is required to translate sequences when the loaded "
@@ -341,7 +357,13 @@ class VariantSimulationPlugin:
         request = urllib.request.Request(url, data=data, headers=headers)
         try:
             with urllib.request.urlopen(request, timeout=self.HTTP_TIMEOUT) as response:
-                return json.loads(response.read().decode("utf-8"))
+                body = response.read().decode("utf-8")
+                try:
+                    return json.loads(body)
+                except json.JSONDecodeError as exc:
+                    raise RuntimeError(
+                        f"Engine at {url} did not return valid JSON: {body[:200]}"
+                    ) from exc
         except urllib.error.HTTPError as exc:
             detail = ""
             try:
