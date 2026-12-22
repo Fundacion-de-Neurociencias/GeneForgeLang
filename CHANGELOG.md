@@ -42,6 +42,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - These releases require Python 3.10 or newer, so the pins carry the marker `python_version >= '3.10'`. The core library still installs on Python 3.9; the `web`, `ml` and `dev` extras add these packages only on 3.10+
 
 ### Added
+- **RNA-seq Module Plugin (`gfl-plugin-rnaseq-splam`)**:
+  - Added a satellite plugin that launches an external, containerised Snakemake RNA-seq module through its `run.sh` and returns the paths, SHA-256 and provenance of the outputs declared in `gfl_outputs.json`.
+  - `action` and `target` are mandatory; failed runs and missing or empty declared outputs raise `RnaseqModuleError`. No GFL core module changes.
+  - The module and its Docker image are distributed separately.
 - **Real NumPy Gaussian Process `BayesianOptimizer` backend (`computed` provenance)**:
   - Added `src/geneforgelang/plugins/builtin/gp_bayesian_optimizer.py` (`GaussianProcessBayesianOptimizer`) implementing an RBF-kernel Gaussian Process with Cholesky factorization and Expected Improvement (EI) / UCB acquisition over continuous and discrete search spaces, labelled `provenance.kind == "computed"`.
   - Kept `example_implementations.BayesianOptimizer` unchanged and honestly labelled `"simulated"`.

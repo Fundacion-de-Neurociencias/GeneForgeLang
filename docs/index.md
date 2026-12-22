@@ -82,6 +82,7 @@ Decoupled, amputable satellite plugins integrating foundational bio-AI models:
 - **`gfl-plugin-depmap`**: Broad DepMap CRISPR co-dependency screening and epistemic stop-gates.
 - **`gfl-plugin-alphagenome`**: Google DeepMind AlphaGenome Atlas (AVI score across 18 modalities, TF-MoDISco-lite motifs).
 - **`gfl-plugin-clawbio`**: Adversarial perturbation and biological stress-testing.
+- **`gfl-plugin-rnaseq-splam`**: Launches an external Snakemake RNA-seq module, from FASTQ to transcript-level results ([details](geneforgelang/features/rnaseq_splam_plugin.md)).
 
 ### Core Plugins
 

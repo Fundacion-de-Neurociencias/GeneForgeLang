@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gfl-plugin-rnaseq-splam"
+version = "0.1.2"
+description = "GFL plugin that launches the Snakemake RNA-seq module (STAR, Splam, StringTie, edgeR-limma, rMATS) as a black box"
+readme = "README.md"
+license = { text = "MIT" }
+# The GFL registry calls entry_points().select(), available from Python 3.10.
+requires-python = ">=3.10"
+dependencies = ["geneforgelang>=1.0.0"]
+
+[project.optional-dependencies]
+test = ["pytest>=8.0"]
+
+# The GFL registry only looks in the "gfl.plugins" group.
+[project.entry-points."gfl.plugins"]
+rnaseq_splam = "gfl_plugin_rnaseq_splam.plugin:RnaseqSplamPlugin"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["gfl_plugin_rnaseq_splam*"]

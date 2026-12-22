@@ -198,6 +198,8 @@ jev = "gfl_plugin_jev.plugin:JevDecisionPlugin"
 clawbio = "gfl_plugin_clawbio.plugin:ClawBioPlugin"
 ```
 
+- `gfl-plugin-rnaseq-splam` wraps an external workflow instead of a model. It launches a containerised Snakemake RNA-seq module through the module's own launcher and returns the paths and provenance of its declared outputs ([details](geneforgelang/features/rnaseq_splam_plugin.md)). It registers in the `gfl.plugins` group, the one `PluginRegistry` discovers.
+
 ### Isolation & Resilience Principles
 1. **Full Amputability**: Uninstalling any plugin never breaks core parsing or AST validation.
 2. **Graceful Fallback**: If an optional plugin is absent, the validator issues actionable guidance or directs to containerized alternatives.
