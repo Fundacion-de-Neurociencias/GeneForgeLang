@@ -397,6 +397,10 @@ src/geneforgelang/
 │   ├── non_canonical_na.py     # Non-canonical nucleic acid target vs. agent gate
 │   ├── non_canonical_translation.py # Extended-codon & dual-anticodon tRNA recoding gate
 │   └── api.py                  # Public programmatic Python API
+├── extensions/                 # Amputable metadata-only extensions (`protein_evidence`, `interaction_evidence`)
+├── semantic/                   # Epistemic lattice, ontology, and evidence contracts
+├── governance/                 # Behavioral equivalence and audit utilities
+├── ir/                         # Intermediate representations and multi-hop graphs
 ├── visualization/              # Interactive visualization instruments (GF-HelixView)
 │   └── dna_helix_viewer.py
 ├── plugins/                    # Extensible plugin architecture (BioPython, BLAST, GATK)
@@ -434,18 +438,7 @@ Registering a plugin with `geneforgelang.plugins.plugin_registry.register_plugin
 
 ## Web Interface (Not working!)
 
-Launch the web interface for interactive workflow development:
-
-```bash
-gfl web --host 0.0.0.0 --port 8080
-```
-
-Features:
-
-- Visual workflow editor
-- Real-time validation
-- Execution monitoring
-- Result visualization
+The web interface (`gfl web --host 0.0.0.0 --port 8080`) is not functional in this version. Planned scope includes a visual workflow editor, real-time validation, execution monitoring, and result visualization.
 
 ## API Reference
 
@@ -468,8 +461,8 @@ Every plugin and connector shipped in this package is simulated or a stub (rando
 
 ```bash
 # Clone repository
-git clone <repository-url>
-cd <repository-directory>
+git clone https://github.com/Fundacion-de-Neurociencias/GeneForgeLang.git
+cd GeneForgeLang
 
 # Install in development mode
 pip install -e .[dev]
@@ -486,10 +479,15 @@ pytest
 ```text
 GeneForgeLang/
 ├── src/geneforgelang/    # Source code
-├── tests/                # Test suite
-├── docs/                 # Documentation
+├── gfl-plugin-*/         # First-party decoupled satellite plugins
+├── formal/               # Lean 4 mechanized semantic verification
+├── schema/               # Schema definitions
+├── tests/                # Test suite & conformance cases
+├── docs/                 # Documentation & RFCs
 ├── examples/             # Usage examples
-├── resources/            # Dev tools, scripts, ...
+├── notebooks/            # Exploratory notebooks
+├── scripts/              # Utility scripts
+├── resources/            # Dev tools, assets
 └── pyproject.toml        # Project configuration
 ```
 
@@ -546,6 +544,8 @@ Today 9 of 36 cases pass and 27 are listed as known failures, because the valida
 | | Multi-Modal SynthID Bio Watermarking | [`biosecurity_watermark.md`](docs/geneforgelang/features/biosecurity_watermark.md) |
 | **Tooling & Visualization** | GF-HelixView Dynamic 2.5D DNA Helix Explorer | [`dna_helix_viewer.md`](docs/geneforgelang/features/dna_helix_viewer.md) |
 | | Graphify Static AST & Grammar Knowledge Graph | [`graphify_static_grammar_index.md`](docs/geneforgelang/features/graphify_static_grammar_index.md) |
+| **Metadata Extensions** | Protein Foundation Model Evidence (`protein_evidence`) | [`protein_foundation_extension.md`](docs/protein_foundation_extension.md) |
+| | Interaction Trajectory Evidence (`interaction_evidence`) | [`interaction_trajectory_extension.md`](docs/interaction_trajectory_extension.md) |
 
 ## License
 
@@ -553,11 +553,11 @@ This project is licensed under the MIT License - see the [license](license) file
 
 ## Citation
 
-If you use GFL in your research, please cite:
+If you use GFL in your research, please cite using [`CITATION.cff`](CITATION.cff) or:
 
 ```bibtex
 @software{geneforgelang2025,
-  title={GFL: A Professional DSL for Genomic Workflows},
+  title={GeneForgeLang: The Symbolic Language for Biological Reasoning},
   author={GFL Development Team},
   year={2025},
   version={1.0.0}
