@@ -35,6 +35,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - These releases require Python 3.10 or newer, so the pins carry the marker `python_version >= '3.10'`. The core library still installs on Python 3.9; the `web`, `ml` and `dev` extras add these packages only on 3.10+
 
 ### Added
+- **Interaction Trajectory Evidence Extension & RFC 003 Addendum (`I-INT-1`, `I-INT-2`)**:
+  - Extended `docs/rfc/003-multiscale-context-feedback-and-purpose-bound-evidence.md` so step-indexed `at` and `ContextState` explicitly cover `INTERACTS` trajectories at `ATOMIC`/`MOLECULAR`, adding invariants `I-INT-1` (non-collapsing dynamic equivalence) and `I-INT-2` (non-promotion of trajectory metadata).
+  - Proved `static_projection_not_injective` and `trajectory_metadata_no_score_promotion` in `formal/GFLFormal/MultiscaleRFC003.lean`.
+  - Added isolated, provider-neutral, metadata-only extension `src/geneforgelang/extensions/interaction_evidence/` (`ast_nodes.py`, `bridge.py`, `governance.json`), documentation (`docs/interaction_trajectory_extension.md`), and tests (`tests/extensions/test_interaction_evidence.py`).
 - **Lean 4 Mechanized Semantic Verification (`formal/`)**:
   - Added Mathlib-free Lean 4 (`v4.36.0`) formal verification package (`formal/lakefile.toml`, `formal/lean-toolchain`, `formal/README.md`).
   - Proved Epistemic Product Lattice laws and valid-state subspace closure under `meet` and `join` (`GFLFormal.EpistemicLattice`).
