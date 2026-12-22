@@ -196,7 +196,7 @@ def parse_and_validate_gfl(content: str, use_grammar: bool = False) -> tuple[boo
         return False, "❌ Empty content", None
 
     if not HAS_GFL_API:
-        return False, "❌ GFL API not available", None
+        raise DependencyMissingError("GFL API is required to parse and validate workflows")
 
     try:
         start_time = time.time()
@@ -251,7 +251,7 @@ def run_inference(content: str, model_name: str, explain: bool = True) -> tuple[
         return "❌ No content to analyze", ""
 
     if not inference_engine:
-        return "❌ Inference engine not initialized", ""
+        raise DependencyMissingError("Inference engine not initialized")
 
     try:
         start_time = time.time()
@@ -302,7 +302,7 @@ def compare_models(content: str, selected_models: list[str]) -> tuple[str, str]:
         return "❌ No content to analyze", ""
 
     if not inference_engine:
-        return "❌ Inference engine not initialized", ""
+        raise DependencyMissingError("Inference engine not initialized")
 
     try:
         start_time = time.time()
@@ -368,12 +368,14 @@ def compare_models(content: str, selected_models: list[str]) -> tuple[str, str]:
 def get_available_models() -> list[str]:
     """Get list of available inference models."""
     if not inference_engine:
-        return ["heuristic"]  # Default fallback
+        logger.warning("Inference engine unavailable; no models can be listed")
+        return []
 
     try:
-        return inference_engine.list_models()
-    except Exception:
-        return ["heuristic"]
+        return list(inference_engine.list_models())
+    except Exception as e:
+        logger.warning(f"Could not list models from inference engine: {e}")
+        return []
 
 
 def get_model_info(model_name: str) -> str:
@@ -441,6 +443,127 @@ def get_system_stats() -> str:
             pass
 
     return "\\n".join(stats_parts)
+
+
+def _resolve_upload_path(upload) -> str:
+    """Resolve a Gradio file upload to a concrete filesystem path."""
+    if upload is None:
+        raise DependencyMissingError("No file was uploaded")
+
+    # Gradio may hand back a plain path string or a temp-file object
+    if isinstance(upload, str):
+        path = upload
+    else:
+        path = getattr(upload, "name", None) or getattr(upload, "path", None)
+        if path is None:
+            raise DependencyMissingError(f"Unsupported upload object: {type(upload).__name__}")
+
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"Uploaded file not found on disk: {path}")
+
+    return path
+
+
+def process_batch_files(files, model_name: str) -> tuple[str, str]:
+    """Parse, validate and run inference on every uploaded GFL file."""
+    if not files:
+        return "❌ No files uploaded", ""
+
+    if not HAS_GFL_API:
+        raise DependencyMissingError("GFL API is required for batch processing")
+
+    if not inference_engine:
+        raise DependencyMissingError("Inference engine not initialized")
+
+    if isinstance(files, (str, bytes)) or not isinstance(files, (list, tuple)):
+        files = [files]
+
+    batch_start = time.time()
+    records = []
+    summary_parts = [
+        f"📦 **Batch Processing** ({len(files)} files)",
+        f"🔧 **Model**: {model_name}",
+        "=" * 50,
+    ]
+
+    succeeded = 0
+    failed = 0
+
+    for upload in files:
+        try:
+            path = _resolve_upload_path(upload)
+            with open(path, "r", encoding="utf-8", errors="replace") as handle:
+                content = handle.read()
+
+            file_name = os.path.basename(path)
+
+            is_valid, validation_msg, ast = parse_and_validate_gfl(content)
+            if not is_valid or not ast:
+                failed += 1
+                records.append(
+                    {
+                        "file": file_name,
+                        "status": "invalid",
+                        "validation": validation_msg,
+                    }
+                )
+                summary_parts.extend(
+                    [
+                        "",
+                        f"❌ **{file_name}**: validation failed",
+                        f"   {validation_msg}",
+                    ]
+                )
+                continue
+
+            file_start = time.time()
+            result = infer_enhanced(ast, model_name=model_name, explain=True)
+            file_time = time.time() - file_start
+
+            prediction = result.get("label", result.get("prediction", "Unknown"))
+            confidence = result.get("confidence", 0.0)
+
+            succeeded += 1
+            records.append(
+                {
+                    "file": file_name,
+                    "status": "ok",
+                    "prediction": prediction,
+                    "confidence": confidence,
+                    "inference_ms": file_time * 1000,
+                    "result": result,
+                }
+            )
+            summary_parts.extend(
+                [
+                    "",
+                    f"✅ **{file_name}** ({file_time * 1000:.1f}ms)",
+                    f"   🎯 Prediction: {prediction}",
+                    f"   📊 Confidence: {confidence:.1%}",
+                ]
+            )
+
+        except Exception as e:
+            failed += 1
+            file_name = getattr(upload, "name", None) or str(upload)
+            logger.error(f"Batch item failed for {file_name}: {e}")
+            records.append({"file": os.path.basename(file_name), "status": "error", "error": str(e)})
+            summary_parts.extend(["", f"❌ **{os.path.basename(file_name)}**: {str(e)}"])
+
+    total_time = time.time() - batch_start
+    web_stats["analyses_run"] += succeeded
+    web_stats["workflows_executed"] += succeeded
+
+    summary_parts.extend(
+        [
+            "",
+            "=" * 50,
+            f"📈 **Summary**: {succeeded} succeeded, {failed} failed",
+            f"⏱️ **Total Time**: {total_time * 1000:.1f}ms",
+        ]
+    )
+
+    return "\\n".join(summary_parts), json.dumps(records, indent=2, default=str)
 
 
 # Create Gradio interface
@@ -694,152 +817,39 @@ def create_interface() -> gr.Blocks:
                     with gr.Column():
                         batch_results = gr.Textbox(label="Batch Results", lines=15, interactive=False)
 
-                # Batch processing handler
-                def process_batch_files(files, model_name):
-                    if not files:
-                        return "❌ No files uploaded for batch processing"
+                        batch_raw = gr.JSON(label="Batch Results (JSON)", visible=False)
 
-                    if not HAS_GFL_API:
-                        raise DependencyMissingError(
-                            "Batch processing requires the GFL API (gfl.api), "
-                            "which could not be imported in this environment"
-                        )
+                        show_batch_raw = gr.Checkbox(label="Show Raw Batch Results", value=False)
 
-                    if inference_engine is None:
-                        ok, msg = initialize_inference_engine()
-                        if not ok:
-                            return f"❌ Inference engine unavailable: {msg}"
+                # Event handlers for batch tab
+                def toggle_batch_raw_visibility(show):
+                    return gr.update(visible=show)
 
-                    entries = files if isinstance(files, (list, tuple)) else [files]
-                    results = []
-                    started = time.time()
-
-                    for entry in entries:
-                        path = getattr(entry, "name", entry)
-                        if isinstance(path, dict):
-                            path = path.get("name") or path.get("path")
-                        if not path:
-                            results.append({"file": "unknown", "status": "error", "error": "No file path provided"})
-                            continue
-
-                        path = str(path)
-                        name = os.path.basename(path) or path
-
-                        try:
-                            with open(path, "r", encoding="utf-8", errors="replace") as fh:
-                                content = fh.read()
-                        except OSError as exc:
-                            logger.error(f"Could not read batch file {path}: {exc}")
-                            results.append({"file": name, "status": "unreadable", "error": str(exc)})
-                            continue
-
-                        if not content.strip():
-                            results.append({"file": name, "status": "error", "error": "File is empty"})
-                            continue
-
-                        try:
-                            ast = parse(content)
-                            validation = validate(ast, enhanced=True)
-
-                            if isinstance(validation, list):
-                                errors = [str(e) for e in validation]
-                                is_valid = len(errors) == 0
-                            else:
-                                errors = [str(e) for e in getattr(validation, "errors", [])]
-                                is_valid = bool(getattr(validation, "is_valid", not errors))
-
-                            if not is_valid:
-                                results.append(
-                                    {
-                                        "file": name,
-                                        "status": "invalid",
-                                        "errors": errors[:3] or ["validation failed"],
-                                    }
-                                )
-                                continue
-
-                            file_start = time.time()
-                            result = infer_enhanced(ast, model_name=model_name, explain=False)
-                            elapsed_ms = (time.time() - file_start) * 1000
-
-                            confidence = result.get("confidence", 0.0)
-                            try:
-                                confidence = float(confidence)
-                            except (TypeError, ValueError):
-                                confidence = 0.0
-
-                            results.append(
-                                {
-                                    "file": name,
-                                    "status": "ok",
-                                    "prediction": result.get("label", result.get("prediction", "Unknown")),
-                                    "confidence": confidence,
-                                    "model_used": result.get("model_used", model_name),
-                                    "time_ms": elapsed_ms,
-                                }
-                            )
-                            web_stats["analyses_run"] += 1
-
-                        except Exception as exc:
-                            logger.exception(f"Batch inference failed for {name}: {exc}")
-                            results.append({"file": name, "status": "error", "error": str(exc)})
-
-                    web_stats["workflows_executed"] += len(results)
-
-                    succeeded = [r for r in results if r.get("status") == "ok"]
-                    failed = [r for r in results if r.get("status") != "ok"]
-
-                    lines = [
-                        "📦 Batch Processing Results",
-                        "=" * 40,
-                        f"Files processed: {len(results)}",
-                        f"Succeeded: {len(succeeded)}",
-                        f"Failed: {len(failed)}",
-                        f"Model: {model_name}",
-                        f"Total time: {(time.time() - started) * 1000:.1f}ms",
-                    ]
-
-                    for record in results:
-                        status = record.get("status")
-                        if status == "ok":
-                            lines.append(
-                                f"✅ {record['file']}: {record['prediction']} "
-                                f"({record['confidence']:.1%}) [{record['time_ms']:.1f}ms]"
-                            )
-                        elif status == "invalid":
-                            lines.append(
-                                f"⚠️ {record['file']}: invalid workflow — {'; '.join(record.get('errors', []))}"
-                            )
-                        elif status == "unreadable":
-                            lines.append(f"❌ {record['file']}: could not read file — {record.get('error')}")
-                        else:
-                            lines.append(f"❌ {record['file']}: {record.get('error')}")
-
-                    if succeeded:
-                        avg_confidence = sum(r["confidence"] for r in succeeded) / len(succeeded)
-                        lines.extend(
-                            [
-                                "",
-                                f"📈 Average confidence (successful files): {avg_confidence:.1%}",
-                            ]
-                        )
-
-                    lines.extend(["", "🧾 Raw results:", json.dumps({"results": results}, indent=2, default=str)])
-
-                    return "\n".join(lines)
+                show_batch_raw.change(toggle_batch_raw_visibility, [show_batch_raw], [batch_raw])
 
                 process_batch_btn.click(
                     process_batch_files,
                     inputs=[file_upload, batch_model],
-                    outputs=[batch_results],
+                    outputs=[batch_results, batch_raw],
                 )
 
     return interface
 
 
-def launch_interface(**kwargs) -> None:
-    """Create and launch the GeneForgeLang web interface."""
-    create_interface().launch(**kwargs)
+def launch_interface(
+    share: bool = False,
+    server_name: str | None = None,
+    server_port: int | None = None,
+    **launch_kwargs,
+) -> None:
+    """Build the interface and start the Gradio server."""
+    interface = create_interface()
+    interface.launch(
+        share=share,
+        server_name=server_name,
+        server_port=server_port,
+        **launch_kwargs,
+    )
 
 
 if __name__ == "__main__":
