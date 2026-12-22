@@ -1,20 +1,4 @@
 {
-  "v1.3.0/loci/01_valid_definition.gfl": {
-    "reason": "The validator does not recognise 'loci' as a main block (SEMANTIC006).",
-    "tracking": "tests/conformance_suite/README.md (Current result)"
-  },
-  "v1.3.0/loci/06_multiple_loci.gfl": {
-    "reason": "The validator does not recognise 'loci' as a main block (SEMANTIC006).",
-    "tracking": "tests/conformance_suite/README.md (Current result)"
-  },
-  "v1.3.0/loci/07_complex_elements.gfl": {
-    "reason": "The validator does not recognise 'loci' as a main block (SEMANTIC006).",
-    "tracking": "tests/conformance_suite/README.md (Current result)"
-  },
-  "v1.3.0/loci/08_edge_coordinates.gfl": {
-    "reason": "The validator does not recognise 'loci' as a main block (SEMANTIC006).",
-    "tracking": "tests/conformance_suite/README.md (Current result)"
-  },
   "v1.3.0/simulate/01_simple_simulation.gfl": {
     "reason": "The validator does not support the 'simulate' block of v1.3.0 (SEMANTIC002, SEMANTICTYPE001).",
     "tracking": "tests/conformance_suite/README.md (Current result)"
@@ -39,30 +23,6 @@
     "reason": "The validator does not support the 'simulate' block of v1.3.0 (SEMANTIC002, SEMANTICTYPE001).",
     "tracking": "tests/conformance_suite/README.md (Current result)"
   },
-  "v1.3.0/spatial_predicates/01_is_within_pass.gfl": {
-    "reason": "The validator requires rule 'if'/'then' fields to be dicts and has no spatial predicates (SEMANTIC002).",
-    "tracking": "tests/conformance_suite/README.md (Current result)"
-  },
-  "v1.3.0/spatial_predicates/02_is_within_fail.gfl": {
-    "reason": "The validator requires rule 'if'/'then' fields to be dicts and has no spatial predicates (SEMANTIC002).",
-    "tracking": "tests/conformance_suite/README.md (Current result)"
-  },
-  "v1.3.0/spatial_predicates/03_distance_between.gfl": {
-    "reason": "The validator requires rule 'if'/'then' fields to be dicts and has no spatial predicates (SEMANTIC002).",
-    "tracking": "tests/conformance_suite/README.md (Current result)"
-  },
-  "v1.3.0/spatial_predicates/04_is_in_contact.gfl": {
-    "reason": "The validator requires rule 'if'/'then' fields to be dicts and has no spatial predicates (SEMANTIC002).",
-    "tracking": "tests/conformance_suite/README.md (Current result)"
-  },
-  "v1.3.0/spatial_predicates/05_complex_logical_conditions.gfl": {
-    "reason": "The validator requires rule 'if'/'then' fields to be dicts and has no spatial predicates (SEMANTIC002).",
-    "tracking": "tests/conformance_suite/README.md (Current result)"
-  },
-  "v1.3.0/spatial_predicates/08_edge_case_same_coordinates.gfl": {
-    "reason": "The validator requires rule 'if'/'then' fields to be dicts and has no spatial predicates (SEMANTIC002).",
-    "tracking": "tests/conformance_suite/README.md (Current result)"
-  },
   "v1.4.0/large_scale_editing/01_delete_operation.gfl": {
     "reason": "The document is not valid YAML (a call-style predicate 'expression_is(...)'); the parser raises.",
     "tracking": "tests/conformance_suite/README.md (Current result)"
@@ -73,18 +33,6 @@
   },
   "v1.4.0/large_scale_editing/03_invert_operation.gfl": {
     "reason": "The document is not valid YAML (a call-style predicate 'expression_is(...)'); the parser raises.",
-    "tracking": "tests/conformance_suite/README.md (Current result)"
-  },
-  "v1.5.0/locityper_haplotyping/01_loci_with_haplotype_panel.gfl": {
-    "reason": "The validator does not recognise 'loci' as a main block (SEMANTIC006).",
-    "tracking": "tests/conformance_suite/README.md (Current result)"
-  },
-  "v1.5.0/locityper_haplotyping/02_locityper_analyze_block.gfl": {
-    "reason": "The validator cannot load schema/locityper_types.yml and rejects the document (SEMANTIC001, SEMANTICSCHEMA001).",
-    "tracking": "tests/conformance_suite/README.md (Current result)"
-  },
-  "v1.5.0/locityper_haplotyping/03_genotype_result_schema.gfl": {
-    "reason": "The validator cannot load schema/locityper_types.yml and rejects the document (SEMANTIC001, SEMANTICSCHEMA001).",
     "tracking": "tests/conformance_suite/README.md (Current result)"
   }
 }
