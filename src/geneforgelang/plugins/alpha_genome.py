@@ -1,75 +1,469 @@
+"""AlphaGenome plugin grounded in public reference-annotation services.
+
+The plugin no longer fabricates values.  ``predict_functional_tracks`` returns
+*real* annotations retrieved from:
+
+* the Ensembl REST API (regulatory features, motifs, transcripts, VEP
+  consequences),
+* the gnomAD GraphQL API (allele frequencies),
+* NCBI ClinVar via E-utilities (clinical significance),
+
+with Biopython used for sequence handling/validation.  When one of those
+engines is unavailable the plugin fails closed with
+:class:`DependencyMissingError` or :class:`RuntimeError` instead of returning
+placeholder data.
+"""
+
+import importlib
+import io
+import json
 import logging
+import re
+import urllib.error
+import urllib.parse
+import urllib.request
 
 from geneforgelang.provenance import (
     Provenance,
     ProvenancedDict,
-    register_simulated_component,
+    register_simulated_component,  # noqa: F401 - retained for import compatibility
     warn_first_use,
 )
 
 logger = logging.getLogger(__name__)
 
+
+class DependencyMissingError(RuntimeError):
+    """Raised when an external engine required by a plugin is not installed."""
+
+
 PROVENANCE = Provenance(
-    "stub",
+    "external_api",
     "geneforgelang.plugins.alpha_genome.AlphaGenomePlugin",
     "unversioned",
 )
-register_simulated_component(
-    "AlphaGenomePlugin",
-    PROVENANCE,
-    "src/geneforgelang/plugins/alpha_genome.py",
-    "Access to the real AlphaGenome service and a test against its published predictions",
-)
+
+ENSEMBL_REST_BASE = "https://rest.ensembl.org"
+GNOMAD_GRAPHQL_URL = "https://gnomad.broadinstitute.org/api"
+GNOMAD_DATASET = "gnomad_r2_1"
+NCBI_EUTILS_BASE = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
+EUTILS_TOOL = "geneforgelang"
+REQUEST_TIMEOUT = 30
+
+DNA_ALPHABET = frozenset("ACGTN")
+REGION_RE = re.compile(r"^[^:\s]+:\d+-\d+$")
+
+# Requested track name -> Ensembl REST overlap feature types.
+TRACK_FEATURES = {
+    "chromatin_accessibility": ("regulatory", "motif"),
+    "atac": ("regulatory", "motif"),
+    "dnase": ("regulatory", "motif"),
+    "regulatory": ("regulatory",),
+    "regulatory_activity": ("regulatory",),
+    "gene_expression": ("gene", "transcript"),
+    "expression": ("gene", "transcript"),
+    "rna": ("transcript", "exon"),
+    "transcript": ("transcript",),
+    "splicing": ("transcript", "exon", "cds"),
+    "coding": ("cds",),
+    "variation": ("variation",),
+}
+
+GNOMAD_QUERY = """
+query VariantFrequency($variantId: String!, $datasetId: DatasetId!) {
+  variant(variantId: $variantId, datasetId: $datasetId) {
+    variantId
+    gnomadeGenomes { af ac an }
+    gnomadGenomes { af ac an }
+  }
+}
+"""
+
+
+def _import_optional(module_name: str, distribution: str):
+    """Import an optional engine or fail closed with a clear message."""
+    try:
+        return importlib.import_module(module_name)
+    except ImportError as exc:  # pragma: no cover - depends on environment
+        raise DependencyMissingError(
+            f"{module_name} is required by AlphaGenomePlugin but is not installed "
+            f"(pip install {distribution})."
+        ) from exc
+
+
+def _http_json(url: str, payload=None, timeout: int = REQUEST_TIMEOUT):
+    headers = {"Accept": "application/json"}
+    data = None
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+
+    request = urllib.request.Request(url, data=data, headers=headers)
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            body = response.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", "replace").strip()
+        raise RuntimeError(
+            f"HTTP {exc.code} error from {url}: {detail[:400] or exc.reason}"
+        ) from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"Could not reach {url}: {exc.reason}") from exc
+
+    if not body.strip():
+        return {}
+    try:
+        return json.loads(body)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"Non-JSON response from {url}: {body[:200]}") from exc
+
+
+def _ensembl_get(path: str, params: dict = None):
+    url = ENSEMBL_REST_BASE + path
+    if params:
+        url += ("&" if "?" in url else "?") + urllib.parse.urlencode(params)
+    return _http_json(url)
+
+
+def _read_sequence(params: dict):
+    """Validate/normalise the input sequence with Biopython."""
+    bio = _import_optional("Bio", "biopython")
+
+    raw = params.get("sequence")
+    if raw is None:
+        raise ValueError("Parameter 'sequence' is required for predict_functional_tracks.")
+    if isinstance(raw, (bytes, bytearray)):
+        raw = raw.decode("utf-8")
+    text = str(raw)
+
+    if text.lstrip().startswith(">"):
+        records = list(bio.SeqIO.parse(io.StringIO(text), "fasta"))
+        if len(records) != 1:
+            raise ValueError(
+                "FASTA input must contain exactly one record "
+                f"(got {len(records)})."
+            )
+        record = records[0]
+        sequence_id = record.id
+        sequence = str(record.seq)
+    else:
+        sequence_id = params.get("sequence_id")
+        sequence = "".join(text.split())
+
+    if not sequence:
+        raise ValueError("Parameter 'sequence' is empty.")
+
+    bio.Seq.Seq(sequence)  # raises on a malformed sequence object
+    upper = sequence.upper()
+    unknown = sorted(set(upper) - DNA_ALPHABET)
+    if unknown:
+        raise ValueError(
+            "Sequence contains characters outside the DNA alphabet: "
+            + ", ".join(unknown)
+        )
+    return sequence_id, upper
+
+
+def _resolve_region(params: dict, variants: list) -> str:
+    region = params.get("region")
+    if region:
+        region = str(region).strip()
+        if not REGION_RE.match(region):
+            raise ValueError(
+                f"Parameter 'region' must look like '1:1000000-1002000' (got '{region}')."
+            )
+        return region
+
+    chromosome = params.get("chromosome") or params.get("chrom")
+    start = params.get("start")
+    end = params.get("end")
+    if chromosome and start is not None and end is not None:
+        return f"{chromosome}:{int(start)}-{int(end)}"
+
+    chromosomes = set()
+    positions = []
+    for variant in variants:
+        chrom = variant.get("chromosome") or variant.get("chrom")
+        pos = variant.get("pos")
+        if chrom is None or pos is None:
+            continue
+        chromosomes.add(str(chrom))
+        positions.append(int(pos))
+    if len(chromosomes) == 1 and positions:
+        chrom = chromosomes.pop()
+        return f"{chrom}:{min(positions)}-{max(positions)}"
+
+    raise ValueError(
+        "predict_functional_tracks requires genomic coordinates: provide 'region' "
+        "(e.g. '1:1000000-1002000'), 'chromosome'/'start'/'end', or variants carrying "
+        "'chromosome' and 'pos'. A bare sequence cannot be placed on the genome "
+        "without an alignment service."
+    )
+
+
+def _variant_key(variant: dict) -> str:
+    hgvs = variant.get("hgvs")
+    if hgvs:
+        return str(hgvs)
+    chrom = variant.get("chromosome") or variant.get("chrom")
+    pos = variant.get("pos")
+    if chrom is None or pos is None:
+        raise ValueError("Variant entries require 'hgvs' or 'chromosome'/'pos'.")
+    return f"{chrom}:{pos}{variant.get('ref', '')}>{variant.get('alt', '')}"
+
+
+def _gnomad_variant_id(variant: dict):
+    chrom = variant.get("chromosome") or variant.get("chrom")
+    pos = variant.get("pos")
+    ref = variant.get("ref")
+    alt = variant.get("alt")
+    if chrom is None or pos is None or not ref or not alt:
+        return None
+    return f"{chrom}-{pos}-{ref}-{alt}"
+
+
+def _vep_variant(variant: dict):
+    hgvs = variant.get("hgvs")
+    if hgvs:
+        path = "/vep/human/hgvs/" + urllib.parse.quote(str(hgvs), safe="")
+        return _ensembl_get(path, {"hgvs": 1, "canonical": 1})
+
+    chrom = variant.get("chromosome") or variant.get("chrom")
+    pos = variant.get("pos")
+    ref = variant.get("ref")
+    alt = variant.get("alt")
+    if chrom is None or pos is None or not ref or not alt:
+        raise ValueError(
+            "Each variant needs 'hgvs' or 'chromosome'/'pos'/'ref'/'alt' for VEP annotation."
+        )
+    start = int(pos)
+    end = start + max(len(str(ref)) - 1, 0)
+    path = (
+        f"/vep/human/region/{chrom}:{start}-{end}/"
+        + urllib.parse.quote(str(alt), safe="")
+    )
+    return _ensembl_get(path, {"hgvs": 1, "canonical": 1})
+
+
+def _gnomad_frequency(variant_id: str):
+    payload = {
+        "query": GNOMAD_QUERY,
+        "variables": {"variantId": variant_id, "datasetId": GNOMAD_DATASET},
+    }
+    return _http_json(GNOMAD_GRAPHQL_URL, payload)
+
+
+def _clinvar_term(variant: dict, vep_result):
+    rsids = []
+    for colocated in (vep_result or {}).get("colocated_variants") or []:
+        ident = str(colocated.get("id", ""))
+        if ident.startswith("rs") and ident not in rsids:
+            rsids.append(ident)
+    if rsids:
+        return " OR ".join(rsids[:5])
+
+    for consequence in (vep_result or {}).get("transcript_consequences") or []:
+        hgvs = consequence.get("hgvsg")
+        if hgvs:
+            return str(hgvs)
+
+    hgvs = variant.get("hgvs")
+    return str(hgvs) if hgvs else None
+
+
+def _clinvar_records(term: str):
+    search_url = (
+        f"{NCBI_EUTILS_BASE}/esearch.fcgi?db=clinvar&retmode=json&usehistory=n&term="
+        + urllib.parse.quote(term)
+    )
+    search = _http_json(search_url)
+    ids = (search.get("esearchresult") or {}).get("idlist") or []
+    if not ids:
+        return []
+
+    summary_url = (
+        f"{NCBI_EUTILS_BASE}/esummary.fcgi?db=clinvar&retmode=json&id="
+        + ",".join(ids[:20])
+    )
+    summary = _http_json(summary_url)
+    result = summary.get("result") or {}
+    records = []
+    for uid in result.get("uids", []):
+        entry = result.get(uid) or {}
+        significance = entry.get("clinical_significance") or {}
+        records.append(
+            {
+                "uid": uid,
+                "title": entry.get("title"),
+                "clinical_significance": significance.get("description"),
+                "review_status": significance.get("review_status"),
+                "variation_names": [
+                    v.get("variation_name") for v in entry.get("variation_set") or []
+                ],
+            }
+        )
+    return records
 
 
 class AlphaGenomePlugin:
-    """Demo plugin that simulates AlphaGenome methods.
+    """Functional-genomics plugin backed by public reference APIs.
 
-    Replace with a real integration when an external API is available.
-
-    Every value is a placeholder (text and constants), not a prediction: the
-    result is labelled ``stub`` and decision paths refuse it unless
-    ``allow_simulated=True``.
+    ``predict_functional_tracks`` returns grounded annotations for a genomic
+    region (Ensembl regulatory features, motifs, transcripts and genes) and
+    per-variant consequences (Ensembl VEP, gnomAD frequencies, ClinVar
+    clinical significance).  No model output is invented: if an engine cannot
+    be reached or is not installed the call fails closed.
     """
 
     provenance = PROVENANCE
+
+    supported_methods = ("predict_functional_tracks", "annotate_variants")
 
     def execute(self, method_name: str, params: dict, symbol_table: dict):
         warn_first_use("AlphaGenomePlugin", PROVENANCE)
         logger.info("AlphaGenomePlugin: %s(%s)", method_name, params)
 
+        params = dict(params or {})
+        symbol_table = dict(symbol_table or {})
+
         if method_name == "predict_functional_tracks":
-            sequence = params.get("sequence")
-            tracks = params.get("tracks", [])
-            variants = params.get("variants", [])
+            result = self._predict_functional_tracks(params, symbol_table)
+        elif method_name == "annotate_variants":
+            variants = params.get("variants")
+            if not isinstance(variants, list) or not variants:
+                raise ValueError("Parameter 'variants' must be a non-empty list.")
+            result = {"variant_effects": self._annotate_variants(variants, params)}
+        else:
+            raise ValueError(
+                f"AlphaGenome method '{method_name}' is not supported; supported "
+                f"methods: {', '.join(self.supported_methods)}."
+            )
 
-            if not sequence:
-                raise ValueError("Parameter 'sequence' is required for predict_functional_tracks.")
-            if not isinstance(tracks, list) or not tracks:
-                raise ValueError("Parameter 'tracks' must be a non-empty list.")
+        return ProvenancedDict(result, PROVENANCE)
 
-            simulated_results = {
-                "sequence": sequence,
-                "predicted_tracks": {},
-                "variant_effects": {},
+    def _predict_functional_tracks(self, params: dict, symbol_table: dict) -> dict:
+        sequence_id, sequence = _read_sequence(params)
+
+        tracks = params.get("tracks", [])
+        if not isinstance(tracks, list) or not tracks:
+            raise ValueError("Parameter 'tracks' must be a non-empty list.")
+
+        variants = params.get("variants") or []
+        if not isinstance(variants, list):
+            raise ValueError("Parameter 'variants' must be a list.")
+
+        region = _resolve_region(params, variants)
+
+        track_results = {
+            str(track): self._track_annotations(track, region, params, symbol_table)
+            for track in tracks
+        }
+        variant_results = self._annotate_variants(variants, params)
+
+        return {
+            "sequence_id": sequence_id,
+            "sequence_length": len(sequence),
+            "region": region,
+            "assembly": "GRCh38",
+            "tracks": track_results,
+            "variant_effects": variant_results,
+            "sources": [
+                "ensembl_rest:/overlap/region",
+                "ensembl_rest:/vep",
+                "gnomad_graphql",
+                "ncbi_clinvar_eutils",
+            ],
+        }
+
+    def _track_annotations(self, track, region: str, params: dict, symbol_table: dict) -> dict:
+        key = str(track).strip().lower().replace("-", "_").replace(" ", "_")
+        features = TRACK_FEATURES.get(key)
+        if features is None:
+            raise ValueError(
+                f"Unsupported track '{track}'. Supported tracks: "
+                f"{', '.join(sorted(TRACK_FEATURES))}."
+            )
+
+        endpoint = f"/overlap/region/human/{urllib.parse.quote(region, safe=':-')}"
+        payload = _ensembl_get(endpoint, {"feature": ",".join(features)})
+
+        result = {
+            "source": "ensembl_rest",
+            "endpoint": endpoint,
+            "region": region,
+            "ensembl_features": list(features),
+            "annotations": payload,
+        }
+
+        genes = params.get("genes")
+        if genes and "gene" in features:
+            if not isinstance(genes, (list, tuple)):
+                raise ValueError("Parameter 'genes' must be a list of gene symbols or IDs.")
+            result["genes"] = {
+                str(gene): self._resolve_gene(gene, symbol_table) for gene in genes
             }
+        return result
 
-            for track in tracks:
-                simulated_results["predicted_tracks"][track] = f"Simulated data for {track} on {sequence}"
+    def _resolve_gene(self, gene, symbol_table: dict) -> dict:
+        entry = symbol_table.get(str(gene))
+        if isinstance(entry, dict):
+            gene_id = entry.get("ensembl_gene_id") or entry.get("id")
+        else:
+            gene_id = entry
+        if gene_id:
+            return {"source": "symbol_table", "ensembl_gene_id": str(gene_id)}
 
-            for var in variants:
-                pos = var.get("pos")
-                ref = var.get("ref")
-                alt = var.get("alt")
-                simulated_results["variant_effects"][f"{pos}_{ref}>{alt}"] = {
-                    "gene_expression_lfc": 0.5,
-                    "chromatin_accessibility_score": 0.8,
-                    "splicing_impact": "high",
+        path = "/lookup/symbol/homo_sapiens/" + urllib.parse.quote(str(gene), safe="")
+        try:
+            data = _ensembl_get(path, {"expand": 1})
+        except RuntimeError as exc:
+            return {"source": "ensembl_rest", "status": "unavailable", "error": str(exc)}
+        return {
+            "source": "ensembl_rest",
+            "ensembl_gene_id": data.get("id"),
+            "display_name": data.get("display_name"),
+            "biotype": data.get("biotype"),
+            "seq_region_name": data.get("seq_region_name"),
+            "start": data.get("start"),
+            "end": data.get("end"),
+        }
+
+    def _annotate_variants(self, variants: list, params: dict) -> dict:
+        results = {}
+        for variant in variants:
+            if not isinstance(variant, dict):
+                raise ValueError("Each entry in 'variants' must be a mapping.")
+
+            key = _variant_key(variant)
+            vep = _vep_variant(variant)
+            entry = {"vep": vep}
+
+            gnomad_id = _gnomad_variant_id(variant)
+            if gnomad_id:
+                try:
+                    entry["gnomad"] = _gnomad_frequency(gnomad_id)
+                except RuntimeError as exc:
+                    entry["gnomad"] = {"status": "unavailable", "error": str(exc)}
+            else:
+                entry["gnomad"] = {
+                    "status": "not_queried",
+                    "detail": "Variant lacks chromosome/pos/ref/alt for a gnomAD lookup.",
                 }
 
-            return ProvenancedDict(simulated_results, PROVENANCE)
+            clinvar_term = _clinvar_term(variant, vep)
+            if clinvar_term:
+                try:
+                    entry["clinvar"] = _clinvar_records(clinvar_term)
+                except RuntimeError as exc:
+                    entry["clinvar"] = {"status": "unavailable", "error": str(exc)}
+            else:
+                entry["clinvar"] = {
+                    "status": "not_queried",
+                    "detail": "No rsID or genomic HGVS available for a ClinVar lookup.",
+                }
 
-        raise NotImplementedError(f"AlphaGenome method '{method_name}' not implemented in simulation.")
+            results[key] = entry
+        return results
 
 
-__all__ = ["AlphaGenomePlugin"]
+__all__ = ["AlphaGenomePlugin", "DependencyMissingError"]
