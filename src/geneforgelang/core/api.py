@@ -648,83 +648,13 @@ def compute_contact_map(coords: Any, threshold: float = 8.0) -> Any:
         threshold: Distance threshold in Angstroms (default: 8.0).
 
     Returns:
-        Binary adjacency/contact matrix of shape [N, N].
+        Binary contact map of shape [N, N] where 1 indicates a contact
+        (distance <= threshold) and 0 indicates no contact. The diagonal
+        is zeroed out to exclude self-contacts.
     """
     import numpy as np
 
-    dist = compute_pairwise_distances(coords)
-    return (dist <= threshold).astype(np.float32)
-
-
-def construct_backbone_frames(
-    n_coords: Any,
-    ca_coords: Any,
-    c_coords: Any,
-) -> tuple[Any, Any]:
-    """Construct SE(3) local rigid frames from protein backbone atoms (N, CA, C).
-
-    Follows Gram-Schmidt orthonormalization for invariant structural biology architectures.
-
-    Args:
-        n_coords: Nitrogen coordinates [N, 3].
-        ca_coords: Alpha carbon coordinates [N, 3].
-        c_coords: Carbonyl carbon coordinates [N, 3].
-
-    Returns:
-        Tuple (rotations [N, 3, 3], translations [N, 3]) representing local frames.
-    """
-    import numpy as np
-
-    n = np.asarray(n_coords, dtype=np.float32)
-    ca = np.asarray(ca_coords, dtype=np.float32)
-    c = np.asarray(c_coords, dtype=np.float32)
-
-    if not (n.shape == ca.shape == c.shape):
-        raise ValueError("Coordinate shapes for N, CA, C must match")
-
-    translations = ca
-    v1 = c - ca
-    e1 = v1 / (np.linalg.norm(v1, axis=-1, keepdims=True) + 1e-8)
-
-    v2 = n - ca
-    dot = np.sum(v2 * e1, axis=-1, keepdims=True)
-    u2 = v2 - dot * e1
-    e2 = u2 / (np.linalg.norm(u2, axis=-1, keepdims=True) + 1e-8)
-    e3 = np.cross(e1, e2)
-
-    rotations = np.stack([e1, e2, e3], axis=-1)
-    return rotations, translations
-
-
-def transform_points_to_local_frames(
-    points: Any,
-    rotations: Any,
-    translations: Any,
-) -> Any:
-    """Transform global 3D points into local SE(3) residue frames: p_local = R^T * (p_global - T)."""
-    import numpy as np
-
-    pts = np.asarray(points, dtype=np.float32)
-    rots = np.asarray(rotations, dtype=np.float32)
-    trans = np.asarray(translations, dtype=np.float32)
-
-    shifted = pts - trans
-    return np.einsum("nij,ni->nj", rots, shifted)
-
-
-__all__ = [
-    "parse",
-    "validate",
-    "infer",
-    "execute",
-    "validate_plugins",
-    "list_available_plugins",
-    "parse_enhanced",
-    "infer_enhanced",
-    "compare_inference_models",
-    "get_api_info",
-    "compute_pairwise_distances",
-    "compute_contact_map",
-    "construct_backbone_frames",
-    "transform_points_to_local_frames",
-]
+    dist_matrix = compute_pairwise_distances(coords)
+    contact_map = (dist_matrix <= threshold).astype(np.int32)
+    np.fill_diagonal(contact_map, 0)
+    return contact_map
