@@ -291,6 +291,7 @@ HASH_KEY_ALLOWLIST = {
     "core/wet_lab_engine.py": "sha256 hash of synthesizability protocol and BioCompute object",
     "governance/semantic_projection.py": "content hash for semantic audit snapshot",
     "governance/snapshot_generator.py": "sha256 cryptographic digest of repository state",
+    "plugins/builtin/gp_bayesian_optimizer.py": "seeded numpy RNG for initial exploration and GP acquisition candidate sampling",
 }
 _PRIMITIVE_ROOTS = {"random", "secrets", "hashlib"}
 
