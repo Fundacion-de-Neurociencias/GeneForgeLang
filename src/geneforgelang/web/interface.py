@@ -748,19 +748,25 @@ def search_clinvar(query: str, retmax: int = 10) -> list[dict]:
     return records
 
 
-def fetch_gnomad_frequency(variant_id: str, dataset: str = "gnomad_r4") -> dict:
-    """Query allele frequency for a variant through the gnomAD GraphQL API."""
+def fetch_gnomad_variant(variant_id: str, dataset: str = "genome") -> dict:
+    """Query the gnomAD GraphQL API for allele-frequency data on a single variant.
+
+    ``variant_id`` uses the gnomAD VCF-style notation, e.g. ``17-43094464-G-A``.
+    """
     variant_id = (variant_id or "").strip()
     if not variant_id:
-        raise ValueError("A gnomAD variant ID (e.g. '17-43045635-A-C') is required")
+        raise ValueError("A gnomAD variant ID is required (e.g. '17-43094464-G-A')")
+    if dataset not in {"genome", "genomes", "exome", "exomes"}:
+        raise ValueError("gnomAD dataset must be one of: genome, genomes, exome, exomes")
 
-    session = _require_requests("gnomAD frequency lookup")
+    session = _require_requests("gnomAD lookup")
     response = session.post(
         GNOMAD_GRAPHQL_URL,
         json={
             "query": _GNOMAD_VARIANT_QUERY,
             "variables": {"variantId": variant_id, "dataset": dataset},
         },
+        headers={"Content-Type": "application/json", "Accept": "application/json"},
         timeout=30,
     )
     response.raise_for_status()
@@ -768,517 +774,526 @@ def fetch_gnomad_frequency(variant_id: str, dataset: str = "gnomad_r4") -> dict:
 
     errors = payload.get("errors")
     if errors:
-        raise RuntimeError(f"gnomAD API error: {errors}")
+        messages = "; ".join(str(err.get("message", err)) for err in errors if isinstance(err, dict)) or str(errors)
+        raise RuntimeError(f"gnomAD API rejected the query for '{variant_id}': {messages}")
 
     variant = (payload.get("data") or {}).get("variant")
-    if variant is None:
-        raise RuntimeError(f"gnomAD returned no variant for '{variant_id}' in dataset '{dataset}'")
+    if not variant:
+        raise RuntimeError(f"gnomAD has no record for variant '{variant_id}' in the '{dataset}' dataset")
 
-    consequence = variant.get("selectedTranscriptConsequence") or {}
     genome = variant.get("genome") or {}
+    consequence = variant.get("selectedTranscriptConsequence") or {}
+    gene = (consequence.get("gene") or {}).get("symbol")
+
     return {
         "variant_id": variant.get("variantId"),
         "dataset": dataset,
-        "allele_frequency": genome.get("af"),
-        "gene_symbol": (consequence.get("gene") or {}).get("symbol"),
         "transcript_id": consequence.get("transcriptId"),
+        "gene_symbol": gene,
+        "allele_frequency": genome.get("af"),
     }
 
 
-def fetch_uniprot_entry(accession: str) -> dict:
-    """Fetch a protein entry from the UniProtKB REST API."""
+def lookup_uniprot(query: str, retmax: int = 10) -> list[dict]:
+    """Search the UniProtKB REST API and return a compact record per entry."""
+    query = (query or "").strip()
+    if not query:
+        raise ValueError("A UniProt search query is required")
+
+    data = _http_get_json(
+        f"{UNIPROT_REST_URL}/search",
+        params={"query": query, "format": "json", "size": int(retmax)},
+        feature="UniProt search",
+    )
+    results = data.get("results") or []
+    if not results:
+        return []
+
+    records = []
+    for entry in results:
+        genes = sorted(
+            {
+                gene.get("geneName", {}).get("value")
+                for gene in (entry.get("genes") or [])
+                if (gene.get("geneName") or {}).get("value")
+            }
+        )
+        recommended = ((entry.get("proteinDescription") or {}).get("recommendedName") or {}).get("fullName") or {}
+        organism = (entry.get("organism") or {}).get("scientificName")
+        records.append(
+            {
+                "accession": entry.get("primaryAccession"),
+                "uniprot_id": entry.get("uniProtkbId"),
+                "protein_name": recommended.get("value"),
+                "gene_symbols": genes,
+                "organism": organism,
+                "length": (entry.get("sequence") or {}).get("length"),
+                "reviewed": entry.get("entryType") == "reviewed",
+            }
+        )
+    return records
+
+
+def fetch_uniprot_entry(accession: str, include_sequence: bool = True) -> dict:
+    """Retrieve a single UniProtKB entry, optionally with its sequence analysis."""
     accession = (accession or "").strip()
     if not accession:
         raise ValueError("A UniProt accession is required")
 
-    data = _http_get_json(f"{UNIPROT_REST_URL}/{accession}.json", feature="UniProt entry lookup")
-    sequence = data.get("sequence") or {}
-    recommended = ((data.get("proteinDescription") or {}).get("recommendedName")) or {}
+    data = _http_get_json(
+        f"{UNIPROT_REST_URL}/{accession}",
+        params={"format": "json"},
+        feature="UniProt entry retrieval",
+    )
+    if not data:
+        raise RuntimeError(f"UniProt returned no entry for accession '{accession}'")
 
-    genes = []
-    for gene in data.get("genes", []) or []:
-        name = (gene.get("geneName") or {}).get("value")
-        if name:
-            genes.append(name)
+    sequence_block = data.get("sequence") or {}
+    raw_sequence = sequence_block.get("value") or ""
+    recommended = ((data.get("proteinDescription") or {}).get("recommendedName") or {}).get("fullName") or {}
 
-    feature_counts: dict[str, int] = {}
-    for feature in data.get("features", []) or []:
-        feature_type = feature.get("type", "unknown")
-        feature_counts[feature_type] = feature_counts.get(feature_type, 0) + 1
-
-    return {
+    record = {
         "accession": data.get("primaryAccession"),
         "uniprot_id": data.get("uniProtkbId"),
-        "protein_name": (recommended.get("fullName") or {}).get("value"),
+        "protein_name": recommended.get("value"),
+        "length": sequence_block.get("length"),
+        "molecular_weight": sequence_block.get("molecularWeight"),
+        "reviewed": data.get("entryType") == "reviewed",
         "organism": (data.get("organism") or {}).get("scientificName"),
-        "length": sequence.get("length"),
-        "sequence": sequence.get("value"),
-        "genes": genes,
-        "feature_counts": feature_counts,
     }
+
+    if include_sequence and raw_sequence:
+        if not HAS_BIOPYTHON:
+            raise DependencyMissingError("Biopython is required to analyse UniProt sequences (pip install biopython)")
+        seq = Seq(raw_sequence)
+        record["sequence"] = raw_sequence
+        record["biopython_molecular_weight"] = float(SeqUtils.molecular_weight(seq, seq_type="protein"))
+        record["amino_acid_composition"] = {
+            residue: raw_sequence.count(residue)
+            for residue in sorted(set(raw_sequence))
+            if residue.isalpha()
+        }
+
+    return record
 
 
 def fetch_pdb_entry(pdb_id: str) -> dict:
-    """Fetch structure summary and entity information from the PDBe API."""
+    """Fetch experimental metadata for a PDB entry from the PDBe API."""
     pdb_id = (pdb_id or "").strip().lower()
-    if len(pdb_id) != 4:
-        raise ValueError("A four-character PDB ID is required")
+    if not pdb_id:
+        raise ValueError("A PDB ID is required")
 
-    summary_payload = _http_get_json(
-        f"{PDBE_API_URL}/summary/{pdb_id}", feature="PDBe entry summary"
-    )
-    molecules_payload = _http_get_json(
-        f"{PDBE_API_URL}/molecules/{pdb_id}", feature="PDBe molecule summary"
-    )
-
-    entries = summary_payload.get(pdb_id) or []
+    payload = _http_get_json(f"{PDBE_API_URL}/{pdb_id}/summary", feature="PDBe entry summary")
+    entries = payload.get(pdb_id) or []
     if not entries:
-        raise RuntimeError(f"PDBe returned no entry for '{pdb_id}'")
+        raise RuntimeError(f"PDBe returned no summary for PDB entry '{pdb_id}'")
 
-    entry = entries[0]
-    molecules = molecules_payload.get(pdb_id) or []
-
+    entry = entries[0] or {}
     return {
         "pdb_id": pdb_id.upper(),
         "title": entry.get("title"),
         "experimental_method": entry.get("experimental_method"),
         "release_date": entry.get("release_date"),
+        "number_of_entities": entry.get("number_of_entities"),
         "resolution": entry.get("resolution"),
-        "entity_count": len(molecules),
-        "entities": [
-            {
-                "entity_id": molecule.get("entity_id"),
-                "molecule_type": molecule.get("molecule_type"),
-                "molecule_name": molecule.get("molecule_name"),
-                "chains": molecule.get("in_chains") or molecule.get("chains"),
-                "length": molecule.get("length"),
-            }
-            for molecule in molecules
-        ],
+        "assembly_count": entry.get("number_of_experimental_assemblies"),
     }
 
 
-def analyze_sequence(fasta_text: str) -> dict:
-    """Parse FASTA content with Biopython and compute per-record statistics."""
-    if not fasta_text or not fasta_text.strip():
-        raise ValueError("FASTA content is required")
-    if not HAS_BIOPYTHON:
-        raise DependencyMissingError("Biopython is required for FASTA analysis (pip install biopython)")
+def fetch_pdb_entities(pdb_id: str) -> list[dict]:
+    """Fetch macromolecule entities (with sequences) for a PDB entry from PDBe."""
+    pdb_id = (pdb_id or "").strip().lower()
+    if not pdb_id:
+        raise ValueError("A PDB ID is required")
 
-    records = list(SeqIO.parse(io.StringIO(fasta_text), "fasta"))
-    if not records:
-        raise ValueError("No FASTA records could be parsed from the provided content")
+    payload = _http_get_json(f"{PDBE_API_URL}/{pdb_id}/molecules", feature="PDBe molecule retrieval")
+    entities = payload.get(pdb_id) or []
+    if not entities:
+        raise RuntimeError(f"PDBe returned no entities for PDB entry '{pdb_id}'")
 
-    analyses = []
-    for record in records:
-        seq = record.seq
-        alphabet = set(str(seq).upper())
-        is_dna = bool(alphabet) and alphabet <= _DNA_ALPHABET
-
-        analysis = {
-            "id": record.id,
-            "description": record.description,
-            "length": len(seq),
-            "alphabet": "dna" if is_dna else "protein",
-            "molecular_weight": float(
-                SeqUtils.molecular_weight(seq, seq_type="DNA" if is_dna else "protein")
-            ),
+    records = []
+    for entity in entities:
+        sequence = entity.get("sequence") or ""
+        record = {
+            "entity_id": entity.get("entity_id"),
+            "entity_name": entity.get("molecule_name"),
+            "sequence": sequence,
+            "length": len(sequence) if sequence else entity.get("number_of_copies"),
+            "chains": [
+                chain.get("chain_id")
+                for chain in (entity.get("chains") or [])
+                if chain.get("chain_id")
+            ],
         }
-        if is_dna:
-            analysis["gc_fraction"] = float(SeqUtils.gc_fraction(seq))
-            if alphabet <= _CANONICAL_DNA_ALPHABET:
-                try:
-                    analysis["translated_protein"] = str(seq.translate())
-                except Exception as exc:  # translation failures are reported, not faked
-                    analysis["translation_error"] = str(exc)
-        analyses.append(analysis)
-
-    return {"record_count": len(analyses), "records": analyses}
+        if sequence and HAS_BIOPYTHON:
+            record["molecular_weight"] = float(SeqUtils.molecular_weight(Seq(sequence), seq_type="protein"))
+        records.append(record)
+    return records
 
 
-def _run_lookup(func, *args):
-    """Execute a lookup, surfacing failures instead of fabricating results."""
+def analyse_sequence(raw_sequence: str, label: str = "sequence") -> dict:
+    """Validate a raw nucleotide sequence and summarise it with Biopython."""
+    cleaned = "".join((raw_sequence or "").upper().split())
+    if not cleaned:
+        raise ValueError("A sequence is required")
+    if not HAS_BIOPYTHON:
+        raise DependencyMissingError("Biopython is required to analyse sequences (pip install biopython)")
+
+    observed = set(cleaned)
+    unknown = sorted(observed - _DNA_ALPHABET)
+    if unknown:
+        raise ValueError(f"{label} contains non-nucleotide characters: {', '.join(unknown)}")
+
+    seq = Seq(cleaned)
+    canonical = observed <= _CANONICAL_DNA_ALPHABET
+    analysis = {
+        "label": label,
+        "length": len(seq),
+        "is_canonical_dna": canonical,
+        "ambiguous_bases": sorted(observed - _CANONICAL_DNA_ALPHABET),
+        "molecular_weight": float(SeqUtils.molecular_weight(seq, seq_type="DNA")),
+        "gc_fraction": float(SeqUtils.gc_fraction(seq)),
+        "base_composition": {base: cleaned.count(base) for base in sorted(observed)},
+    }
+    if canonical:
+        analysis["reverse_complement"] = str(seq.reverse_complement())
+        analysis["translated_protein"] = str(seq.translate())
+    return analysis
+
+
+# ---------------------------------------------------------------------------
+# Gradio front-end
+# ---------------------------------------------------------------------------
+
+
+def _guard(func, *args, **kwargs):
+    """Run a lookup callable, converting failures into (result, error_message)."""
     try:
-        return func(*args)
-    except DependencyMissingError:
-        raise
-    except Exception as exc:
-        logger.error(f"{func.__name__} failed: {exc}")
-        return {"error": f"{func.__name__}: {exc}"}
+        return func(*args, **kwargs), None
+    except DependencyMissingError as exc:
+        return None, f"❌ Missing dependency: {exc}"
+    except Exception as exc:  # noqa: BLE001 - surfaced to the UI
+        logger.exception(f"{getattr(func, '__name__', 'lookup')} failed")
+        return None, f"❌ {exc}"
 
 
-# Create Gradio interface
-def create_interface() -> gr.Blocks:
-    """Create the main Gradio interface."""
+def _gene_lookup_text(symbol: str, species: str) -> str:
+    result, error = _guard(lookup_gene, symbol, species)
+    if error:
+        return error
+    return "\\n".join(
+        [
+            f"🧬 **{result['symbol']}** ({result['species']})",
+            f"   Ensembl ID: {result['ensembl_id']}",
+            f"   Biotype: {result['biotype']}",
+            f"   Locus: {result['chromosome']}:{result['start']}-{result['end']} (strand {result['strand']})",
+            f"   Assembly: {result['assembly_name']}",
+            f"   Description: {result['description'] or 'n/a'}",
+        ]
+    )
 
-    # Initialize engine on startup
-    engine_status = "🔄 Initializing..."
-    if HAS_GFL_API:
-        success, status_msg = initialize_inference_engine()
-        engine_status = status_msg
-        web_stats["sessions_started"] += 1
 
-    with gr.Blocks(
-        title="GeneForgeLang Web Interface",
-        theme=gr.themes.Soft(),
-        css="""
-        .status-box { background-color: #f0f0f0; padding: 10px; border-radius: 5px; }
-        .model-info { background-color: #e8f4f8; padding: 10px; border-radius: 5px; }
-        .error-text { color: #d32f2f; }
-        .success-text { color: #2e7d32; }
-        """,
-    ) as interface:
-        gr.Markdown(
-            """
-        # 🧬 GeneForgeLang Web Interface
+def _gene_sequence_text(ensembl_id: str, sequence_type: str) -> str:
+    result, error = _guard(fetch_gene_sequence, ensembl_id, sequence_type)
+    if error:
+        return error
+    head = result["sequence"][:200]
+    parts = [
+        f"📄 **{result['ensembl_id']}** ({result['sequence_type']})",
+        f"   Length: {result['length']} nt",
+        f"   Molecular weight: {result['molecular_weight']:.1f} Da",
+    ]
+    if "gc_fraction" in result:
+        parts.append(f"   GC fraction: {result['gc_fraction']:.3f}")
+    parts.append(f"   Sequence: {head}{'...' if len(result['sequence']) > len(head) else ''}")
+    return "\\n".join(parts)
 
-        **Interactive platform for genomic workflow design, validation, and analysis**
 
-        This interface provides comprehensive tools for working with GeneForgeLang (GFL):
-        - 📝 **Editor**: Write and validate GFL workflows with real-time feedback
-        - 🤖 **Inference**: Run AI/ML models on your workflows for predictions and insights
-        - 🔬 **Analysis**: Compare multiple models and analyze results
-        - 📊 **Management**: Monitor models, system status, and performance metrics
-        """
+def _clinvar_text(query: str, retmax: int) -> str:
+    result, error = _guard(search_clinvar, query, int(retmax))
+    if error:
+        return error
+    if not result:
+        return "🔍 No ClinVar records matched that query"
+    parts = [f"🏥 **ClinVar** — {len(result)} record(s)", "=" * 40]
+    for record in result:
+        parts.extend(
+            [
+                "",
+                f"• {record['variation_name'] or record['title'] or record['uid']}",
+                f"   Genes: {', '.join(record['genes']) or 'n/a'}",
+                f"   Significance: {record['clinical_significance'] or 'n/a'}",
+                f"   Review status: {record['review_status'] or 'n/a'}",
+            ]
         )
+    return "\\n".join(parts)
 
-        with gr.Row():
-            gr.Markdown(f"**System Status**: {engine_status}")
+
+def _gnomad_text(variant_id: str, dataset: str) -> str:
+    result, error = _guard(fetch_gnomad_variant, variant_id, dataset)
+    if error:
+        return error
+    af = result["allele_frequency"]
+    return "\\n".join(
+        [
+            f"🌍 **gnomAD** — {result['variant_id']} ({result['dataset']})",
+            f"   Gene: {result['gene_symbol'] or 'n/a'}",
+            f"   Transcript: {result['transcript_id'] or 'n/a'}",
+            f"   Allele frequency: {'n/a' if af is None else f'{af:.3e}'}",
+        ]
+    )
+
+
+def _uniprot_text(query: str, retmax: int) -> str:
+    result, error = _guard(lookup_uniprot, query, int(retmax))
+    if error:
+        return error
+    if not result:
+        return "🔍 No UniProt entries matched that query"
+    parts = [f"🧪 **UniProtKB** — {len(result)} entr(ies)", "=" * 40]
+    for record in result:
+        parts.extend(
+            [
+                "",
+                f"• {record['uniprot_id'] or record['accession']} — {record['protein_name'] or 'unnamed'}",
+                f"   Genes: {', '.join(record['gene_symbols']) or 'n/a'}",
+                f"   Organism: {record['organism'] or 'n/a'}",
+                f"   Length: {record['length'] or 'n/a'} aa",
+                f"   Reviewed: {'yes' if record['reviewed'] else 'no'}",
+            ]
+        )
+    return "\\n".join(parts)
+
+
+def _pdb_text(pdb_id: str) -> str:
+    summary, error = _guard(fetch_pdb_entry, pdb_id)
+    if error:
+        return error
+    entities, entity_error = _guard(fetch_pdb_entities, pdb_id)
+    parts = [
+        f"🏗️ **PDB {summary['pdb_id']}**",
+        f"   Title: {summary['title'] or 'n/a'}",
+        f"   Method: {summary['experimental_method'] or 'n/a'}",
+        f"   Released: {summary['release_date'] or 'n/a'}",
+        f"   Entities: {summary['number_of_entities'] or 'n/a'}",
+    ]
+    if summary.get("resolution"):
+        parts.append(f"   Resolution: {summary['resolution']}")
+    if not entity_error:
+        parts.append("")
+        parts.append("**Entities**:")
+        for entity in entities:
+            weight = entity.get("molecular_weight")
+            parts.append(
+                f"   • {entity['entity_id']}: {entity['entity_name'] or 'unnamed'} "
+                f"({entity['length'] or 0} residues"
+                + (f", {weight:.1f} Da" if weight else "")
+                + ")"
+            )
+    return "\\n".join(parts)
+
+
+def _sequence_text(raw_sequence: str) -> str:
+    result, error = _guard(analyse_sequence, raw_sequence)
+    if error:
+        return error
+    parts = [
+        f"🧾 **Sequence analysis** ({result['length']} nt)",
+        f"   Canonical DNA: {'yes' if result['is_canonical_dna'] else 'no'}",
+        f"   Ambiguous bases: {', '.join(result['ambiguous_bases']) or 'none'}",
+        f"   Molecular weight: {result['molecular_weight']:.1f} Da",
+        f"   GC fraction: {result['gc_fraction']:.3f}",
+        f"   Composition: {json.dumps(result['base_composition'])}",
+    ]
+    if "reverse_complement" in result:
+        parts.append(f"   Reverse complement: {result['reverse_complement'][:120]}")
+        parts.append(f"   Translation: {result['translated_protein'][:120]}")
+    return "\\n".join(parts)
+
+
+def _validate_handler(content: str, use_grammar: bool):
+    is_valid, message, ast = parse_and_validate_gfl(content, use_grammar=use_grammar)
+    return message, ast if is_valid else None
+
+
+def _inference_handler(content: str, model_name: str, explain: bool):
+    summary, payload = run_inference(content, model_name, explain=explain)
+    return summary, payload
+
+
+def _compare_handler(content: str, selected_models: list[str]):
+    summary, payload = compare_models(content, selected_models or [])
+    return summary, payload
+
+
+def build_web_interface() -> gr.Blocks:
+    """Construct the GeneForgeLang Gradio interface."""
+    with gr.Blocks(title="GeneForgeLang Workbench") as demo:
+        gr.Markdown("# 🧬 GeneForgeLang Workbench")
+        gr.Markdown("Parse, validate and run GFL workflows, and query public genomic databases.")
 
         with gr.Tabs():
-            # Tab 1: GFL Editor and Validation
-            with gr.Tab("📝 GFL Editor", id="editor"):
+            with gr.Tab("GFL Editor"):
                 with gr.Row():
                     with gr.Column(scale=3):
-                        gr.Markdown("### GFL Workflow Editor")
-
-                        # Sample selection
-                        sample_selector = gr.Dropdown(
-                            choices=list(SAMPLE_GFL_CONTENT.keys()),
-                            label="Load Sample Workflow",
-                            value=None,
+                        sample_picker = gr.Dropdown(
+                            label="Load sample workflow",
+                            choices=list(SAMPLE_GFL_CONTENT),
+                            value="CRISPR Gene Editing",
                         )
-
-                        # GFL content editor
-                        gfl_editor = gr.Textbox(
-                            label="GFL Content",
-                            placeholder="Enter your GFL workflow here...",
-                            lines=15,
-                            max_lines=25,
+                        editor_input = gr.Code(
+                            label="GFL workflow",
+                            language="yaml",
                             value=SAMPLE_GFL_CONTENT["CRISPR Gene Editing"],
                         )
-
-                        with gr.Row():
-                            parse_btn = gr.Button("🔍 Parse & Validate", variant="primary")
-                            use_grammar = gr.Checkbox(label="Use Grammar Parser", value=False)
-
+                        grammar_toggle = gr.Checkbox(label="Use grammar parser", value=False)
+                        validate_button = gr.Button("Parse & validate", variant="primary")
                     with gr.Column(scale=2):
-                        gr.Markdown("### Validation Results")
+                        validation_output = gr.Markdown()
+                        ast_output = gr.JSON(label="Parsed AST")
 
-                        validation_output = gr.Textbox(
-                            label="Status",
-                            lines=10,
-                            interactive=False,
-                            elem_classes=["status-box"],
-                        )
-
-                        ast_output = gr.JSON(label="AST (Abstract Syntax Tree)", visible=False)
-
-                        show_ast = gr.Checkbox(label="Show AST", value=False)
-
-                # Event handlers for editor tab
-                def load_sample(sample_name):
-                    if sample_name:
-                        return SAMPLE_GFL_CONTENT[sample_name]
-                    return ""
-
-                def toggle_ast_visibility(show):
-                    return gr.update(visible=show)
-
-                sample_selector.change(load_sample, [sample_selector], [gfl_editor])
-                show_ast.change(toggle_ast_visibility, [show_ast], [ast_output])
-
-                parse_btn.click(
-                    parse_and_validate_gfl,
-                    inputs=[gfl_editor, use_grammar],
-                    outputs=[gr.State(), validation_output, ast_output],
+                sample_picker.change(
+                    fn=lambda name: SAMPLE_GFL_CONTENT.get(name, ""),
+                    inputs=sample_picker,
+                    outputs=editor_input,
+                )
+                validate_button.click(
+                    fn=_validate_handler,
+                    inputs=[editor_input, grammar_toggle],
+                    outputs=[validation_output, ast_output],
                 )
 
-            # Tab 2: Inference and Analysis
-            with gr.Tab("🤖 AI Inference", id="inference"):
+            with gr.Tab("Inference"):
                 with gr.Row():
-                    with gr.Column(scale=2):
-                        gr.Markdown("### Inference Configuration")
-
-                        inf_content = gr.Textbox(
-                            label="GFL Content for Inference",
-                            lines=8,
-                            value=SAMPLE_GFL_CONTENT["CRISPR Gene Editing"],
-                        )
-
-                        with gr.Row():
-                            model_selector = gr.Dropdown(
-                                choices=get_available_models(),
-                                value="heuristic",
-                                label="Select Model",
-                            )
-                            refresh_models_btn = gr.Button("🔄", scale=0)
-
-                        include_explanation = gr.Checkbox(label="Include Detailed Explanation", value=True)
-
-                        run_inference_btn = gr.Button("🚀 Run Inference", variant="primary")
-
                     with gr.Column(scale=3):
-                        gr.Markdown("### Inference Results")
-
-                        inference_output = gr.Textbox(label="Results", lines=15, interactive=False)
-
-                        raw_results = gr.JSON(label="Raw Results (JSON)", visible=False)
-
-                        show_raw = gr.Checkbox(label="Show Raw Results", value=False)
-
-                # Event handlers for inference tab
-                def refresh_model_list():
-                    return gr.update(choices=get_available_models())
-
-                refresh_models_btn.click(refresh_model_list, outputs=[model_selector])
-                show_raw.change(lambda show: gr.update(visible=show), [show_raw], [raw_results])
-
-                run_inference_btn.click(
-                    run_inference,
-                    inputs=[inf_content, model_selector, include_explanation],
-                    outputs=[inference_output, raw_results],
-                )
-
-            # Tab 3: Model Comparison
-            with gr.Tab("🔬 Model Comparison", id="comparison"):
-                with gr.Row():
-                    with gr.Column(scale=2):
-                        gr.Markdown("### Multi-Model Comparison")
-
-                        cmp_content = gr.Textbox(
-                            label="GFL Content",
-                            lines=8,
-                            value=SAMPLE_GFL_CONTENT["Protein Structure Analysis"],
-                        )
-
-                        cmp_models = gr.Dropdown(
+                        inference_input = gr.Code(label="GFL workflow", language="yaml")
+                        model_dropdown = gr.Dropdown(
+                            label="Model",
                             choices=get_available_models(),
-                            multiselect=True,
-                            label="Models to Compare",
-                            value=get_available_models(),
+                            value=(get_available_models() or [None])[0],
                         )
-
+                        explain_toggle = gr.Checkbox(label="Explain prediction", value=True)
                         with gr.Row():
-                            refresh_cmp_models_btn = gr.Button("🔄 Refresh Models", scale=0)
-                            run_comparison_btn = gr.Button("🔬 Compare Models", variant="primary")
-
-                    with gr.Column(scale=3):
-                        gr.Markdown("### Comparison Results")
-
-                        comparison_output = gr.Textbox(label="Results", lines=18, interactive=False)
-
-                        comparison_raw = gr.JSON(label="Raw Comparison (JSON)", visible=False)
-
-                        show_comparison_raw = gr.Checkbox(label="Show Raw Results", value=False)
-
-                # Event handlers for comparison tab
-                def refresh_comparison_models():
-                    models = get_available_models()
-                    return gr.update(choices=models, value=models)
-
-                refresh_cmp_models_btn.click(refresh_comparison_models, outputs=[cmp_models])
-                show_comparison_raw.change(
-                    lambda show: gr.update(visible=show), [show_comparison_raw], [comparison_raw]
-                )
-                run_comparison_btn.click(
-                    compare_models,
-                    inputs=[cmp_content, cmp_models],
-                    outputs=[comparison_output, comparison_raw],
-                )
-
-            # Tab 4: Model Management and System Status
-            with gr.Tab("📊 Model Management", id="management"):
-                with gr.Row():
+                            run_button = gr.Button("Run inference", variant="primary")
+                            compare_button = gr.Button("Compare models")
+                            refresh_models = gr.Button("Refresh model list")
                     with gr.Column(scale=2):
-                        gr.Markdown("### Model Registry")
+                        inference_output = gr.Markdown()
+                        inference_json = gr.JSON(label="Raw result")
+                        model_info_output = gr.Markdown()
 
-                        mgmt_model = gr.Dropdown(
-                            choices=get_available_models(),
-                            label="Select Model",
-                            value=None,
-                        )
-
-                        with gr.Row():
-                            mgmt_refresh_btn = gr.Button("🔄 Refresh", scale=0)
-                            mgmt_info_btn = gr.Button("ℹ️ Model Info")
-                            mgmt_stats_btn = gr.Button("📈 System Stats")
-
-                    with gr.Column(scale=3):
-                        gr.Markdown("### Details")
-
-                        mgmt_output = gr.Textbox(
-                            label="Information",
-                            lines=20,
-                            interactive=False,
-                            elem_classes=["model-info"],
-                        )
-
-                # Event handlers for management tab
-                def refresh_management_models():
-                    models = get_available_models()
-                    return gr.update(choices=models, value=models[0] if models else None)
-
-                def show_model_info(model_name):
-                    if not model_name:
-                        return "❌ No model selected"
-                    return get_model_info(model_name)
-
-                mgmt_refresh_btn.click(refresh_management_models, outputs=[mgmt_model])
-                mgmt_info_btn.click(show_model_info, inputs=[mgmt_model], outputs=[mgmt_output])
-                mgmt_stats_btn.click(get_system_stats, outputs=[mgmt_output])
-
-            # Tab 5: Batch Processing
-            with gr.Tab("📦 Batch Processing", id="batch"):
-                gr.Markdown(
-                    "### Upload GFL workflow files to parse, validate and run inference in bulk"
+                refresh_models.click(fn=lambda: gr.update(choices=get_available_models()), outputs=model_dropdown)
+                model_dropdown.change(fn=get_model_info, inputs=model_dropdown, outputs=model_info_output)
+                run_button.click(
+                    fn=_inference_handler,
+                    inputs=[inference_input, model_dropdown, explain_toggle],
+                    outputs=[inference_output, inference_json],
+                )
+                compare_button.click(
+                    fn=_compare_handler,
+                    inputs=[inference_input, model_dropdown],
+                    outputs=[inference_output, inference_json],
                 )
 
-                with gr.Row():
-                    with gr.Column(scale=2):
-                        batch_files = gr.Files(
-                            label="GFL Files",
-                            file_types=[".gfl", ".yaml", ".yml", ".txt"],
-                        )
-
-                        with gr.Row():
-                            batch_model = gr.Dropdown(
-                                choices=get_available_models(),
-                                value="heuristic",
-                                label="Model",
-                            )
-                            batch_refresh_btn = gr.Button("🔄", scale=0)
-
-                        run_batch_btn = gr.Button("🚀 Process Batch", variant="primary")
-
-                    with gr.Column(scale=3):
-                        batch_output = gr.Textbox(label="Batch Summary", lines=18, interactive=False)
-
-                        batch_raw = gr.JSON(label="Raw Batch Results (JSON)", visible=False)
-
-                        show_batch_raw = gr.Checkbox(label="Show Raw Results", value=False)
-
-                # Event handlers for batch tab
-                def refresh_batch_models():
-                    models = get_available_models()
-                    return gr.update(choices=models)
-
-                batch_refresh_btn.click(refresh_batch_models, outputs=[batch_model])
-                show_batch_raw.change(
-                    lambda show: gr.update(visible=show), [show_batch_raw], [batch_raw]
+            with gr.Tab("Batch"):
+                batch_files = gr.File(label="GFL files", file_count="multiple")
+                batch_model = gr.Dropdown(
+                    label="Model",
+                    choices=get_available_models(),
+                    value=(get_available_models() or [None])[0],
                 )
-                run_batch_btn.click(
-                    process_batch_files,
+                batch_button = gr.Button("Process batch", variant="primary")
+                batch_summary = gr.Markdown()
+                batch_json = gr.JSON(label="Batch records")
+                batch_button.click(
+                    fn=process_batch_files,
                     inputs=[batch_files, batch_model],
-                    outputs=[batch_output, batch_raw],
+                    outputs=[batch_summary, batch_json],
                 )
 
-            # Tab 6: Genomic Data Lookup
-            with gr.Tab("🧬 Genomic Lookup", id="lookup"):
-                gr.Markdown(
-                    "### Query public genomic resources (Ensembl, ClinVar, gnomAD, UniProt, PDBe)"
-                )
-
+            with gr.Tab("Genomic Lookups"):
                 with gr.Row():
                     with gr.Column():
-                        gr.Markdown("#### Ensembl")
-                        lookup_gene_input = gr.Textbox(label="Gene symbol", value="BRCA1")
-                        lookup_gene_btn = gr.Button("🔎 Lookup Gene")
-                        lookup_gene_output = gr.JSON(label="Gene")
-
-                        seq_id_input = gr.Textbox(label="Ensembl stable ID", value="ENSG00000012048")
-                        seq_type_input = gr.Dropdown(
+                        gr.Markdown("### Ensembl")
+                        gene_symbol = gr.Textbox(label="Gene symbol", value="BRCA1")
+                        species = gr.Textbox(label="Species", value="homo_sapiens")
+                        gene_button = gr.Button("Look up gene")
+                        gene_output = gr.Markdown()
+                        ensembl_id = gr.Textbox(label="Ensembl ID", value="ENSG00000012048")
+                        sequence_type = gr.Dropdown(
+                            label="Sequence type",
                             choices=["cds", "cdna", "genomic", "protein"],
                             value="cds",
-                            label="Sequence type",
                         )
-                        lookup_seq_btn = gr.Button("🧬 Fetch Sequence")
-                        lookup_seq_output = gr.JSON(label="Sequence summary")
-
+                        sequence_button = gr.Button("Fetch sequence")
+                        sequence_output = gr.Markdown()
                     with gr.Column():
-                        gr.Markdown("#### Variants")
-                        clinvar_input = gr.Textbox(label="ClinVar query", value="BRCA1[gene]")
-                        clinvar_btn = gr.Button("🩺 ClinVar Search")
-                        clinvar_output = gr.JSON(label="ClinVar records")
-
-                        gnomad_input = gr.Textbox(label="gnomAD variant ID", value="17-43045635-A-C")
-                        gnomad_dataset = gr.Textbox(label="gnomAD dataset", value="gnomad_r4")
-                        gnomad_btn = gr.Button("📊 gnomAD Frequency")
-                        gnomad_output = gr.JSON(label="gnomAD result")
-
+                        gr.Markdown("### ClinVar / gnomAD")
+                        clinvar_query = gr.Textbox(label="ClinVar query", value="BRCA1[gene]")
+                        clinvar_button = gr.Button("Search ClinVar")
+                        clinvar_output = gr.Markdown()
+                        gnomad_variant = gr.Textbox(label="gnomAD variant", value="17-43094464-G-A")
+                        gnomad_dataset = gr.Dropdown(
+                            label="Dataset",
+                            choices=["genome", "exome"],
+                            value="genome",
+                        )
+                        gnomad_button = gr.Button("Query gnomAD")
+                        gnomad_output = gr.Markdown()
+                with gr.Row():
                     with gr.Column():
-                        gr.Markdown("#### Proteins & Structures")
-                        uniprot_input = gr.Textbox(label="UniProt accession", value="P38398")
-                        uniprot_btn = gr.Button("🧫 UniProt Entry")
-                        uniprot_output = gr.JSON(label="UniProt entry")
+                        gr.Markdown("### UniProt / PDBe")
+                        uniprot_query = gr.Textbox(label="UniProt query", value="BRCA1 AND organism_id:9606")
+                        uniprot_button = gr.Button("Search UniProt")
+                        uniprot_output = gr.Markdown()
+                        pdb_id = gr.Textbox(label="PDB ID", value="7nzs")
+                        pdb_button = gr.Button("Fetch PDB entry")
+                        pdb_output = gr.Markdown()
+                    with gr.Column():
+                        gr.Markdown("### Sequence analysis")
+                        raw_sequence = gr.Textbox(label="Nucleotide sequence", lines=6)
+                        analyse_button = gr.Button("Analyse sequence")
+                        analyse_output = gr.Markdown()
 
-                        pdb_input = gr.Textbox(label="PDB ID", value="1UBQ")
-                        pdb_btn = gr.Button("🧱 PDBe Structure")
-                        pdb_output = gr.JSON(label="PDBe entry")
+                gene_button.click(fn=_gene_lookup_text, inputs=[gene_symbol, species], outputs=gene_output)
+                sequence_button.click(
+                    fn=_gene_sequence_text, inputs=[ensembl_id, sequence_type], outputs=sequence_output
+                )
+                clinvar_button.click(fn=_clinvar_text, inputs=[clinvar_query], outputs=clinvar_output)
+                gnomad_button.click(fn=_gnomad_text, inputs=[gnomad_variant, gnomad_dataset], outputs=gnomad_output)
+                uniprot_button.click(fn=_uniprot_text, inputs=[uniprot_query], outputs=uniprot_output)
+                pdb_button.click(fn=_pdb_text, inputs=[pdb_id], outputs=pdb_output)
+                analyse_button.click(fn=_sequence_text, inputs=[raw_sequence], outputs=analyse_output)
 
-                gr.Markdown("#### Sequence Analysis (Biopython)")
-                fasta_input = gr.Textbox(
-                    label="FASTA content",
-                    lines=8,
-                    placeholder=">example\nATGGCTAGCATGACTGGTGGACAGCAAAGACT...",
-                )
-                fasta_btn = gr.Button("🧪 Analyze FASTA")
-                fasta_output = gr.JSON(label="Sequence analysis")
+            with gr.Tab("System"):
+                stats_output = gr.Markdown()
+                refresh_stats = gr.Button("Refresh statistics")
+                refresh_stats.click(fn=get_system_stats, outputs=stats_output)
+                demo.load(fn=get_system_stats, outputs=stats_output)
 
-                lookup_gene_btn.click(
-                    lambda symbol: _run_lookup(lookup_gene, symbol),
-                    inputs=[lookup_gene_input],
-                    outputs=[lookup_gene_output],
-                )
-                lookup_seq_btn.click(
-                    lambda stable_id, seq_type: _run_lookup(fetch_gene_sequence, stable_id, seq_type),
-                    inputs=[seq_id_input, seq_type_input],
-                    outputs=[lookup_seq_output],
-                )
-                clinvar_btn.click(
-                    lambda query: _run_lookup(search_clinvar, query),
-                    inputs=[clinvar_input],
-                    outputs=[clinvar_output],
-                )
-                gnomad_btn.click(
-                    lambda variant_id, dataset: _run_lookup(fetch_gnomad_frequency, variant_id, dataset),
-                    inputs=[gnomad_input, gnomad_dataset],
-                    outputs=[gnomad_output],
-                )
-                uniprot_btn.click(
-                    lambda accession: _run_lookup(fetch_uniprot_entry, accession),
-                    inputs=[uniprot_input],
-                    outputs=[uniprot_output],
-                )
-                pdb_btn.click(
-                    lambda pdb_id: _run_lookup(fetch_pdb_entry, pdb_id),
-                    inputs=[pdb_input],
-                    outputs=[pdb_output],
-                )
-                fasta_btn.click(
-                    lambda fasta: _run_lookup(analyze_sequence, fasta),
-                    inputs=[fasta_input],
-                    outputs=[fasta_output],
-                )
+        demo.load(fn=lambda: web_stats.__setitem__("sessions_started", web_stats["sessions_started"] + 1))
 
-    return interface
+    return demo
 
 
-def launch_interface(**kwargs) -> None:
-    """Create the interface and launch the Gradio server."""
-    interface = create_interface()
-    interface.launch(**kwargs)
+def launch_web_interface(
+    share: bool = False,
+    server_name: str | None = None,
+    server_port: int | None = None,
+    **launch_kwargs,
+):
+    """Build the interface, initialise the inference engine and launch the app."""
+    ok, message = initialize_inference_engine()
+    logger.info(f"Inference engine initialisation: {message}")
+
+    demo = build_web_interface()
+    return demo.launch(
+        share=share,
+        server_name=server_name,
+        server_port=server_port,
+        **launch_kwargs,
+    )
 
 
 if __name__ == "__main__":
-    launch_interface()
+    launch_web_interface()
