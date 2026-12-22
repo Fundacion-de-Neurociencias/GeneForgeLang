@@ -1,24 +1,4 @@
 {
-  "core_semantics/adversarial/01_essential_gene_knockout.gfl": {
-    "reason": "The validator has no rule that reports VIABILITY_VIOLATION; the document is accepted as valid.",
-    "tracking": "tests/conformance_suite/README.md (Current result)"
-  },
-  "core_semantics/ambiguity/01_multiple_locus_match.gfl": {
-    "reason": "The validator has no rule that reports AMBIGUOUS_TARGET; the document is accepted as valid.",
-    "tracking": "tests/conformance_suite/README.md (Current result)"
-  },
-  "core_semantics/invariants/01_iupac_violation.gfl": {
-    "reason": "The validator has no rule that reports INVALID_SEQUENCE; the document is accepted as valid.",
-    "tracking": "tests/conformance_suite/README.md (Current result)"
-  },
-  "v1.2.0/contracts_and_schemas/01_entity_resolution.gfl": {
-    "reason": "The validator rejects the document (SEMANTIC001/SEMANTIC002: required fields and dict-typed fields of the pathways and hypothesis blocks).",
-    "tracking": "tests/conformance_suite/README.md (Current result)"
-  },
-  "v1.2.0/rules_and_hypothesis/01_hypothesis_link.gfl": {
-    "reason": "The validator rejects the document (SEMANTIC001/SEMANTIC002: required fields and dict-typed fields of the pathways and hypothesis blocks).",
-    "tracking": "tests/conformance_suite/README.md (Current result)"
-  },
   "v1.3.0/loci/01_valid_definition.gfl": {
     "reason": "The validator does not recognise 'loci' as a main block (SEMANTIC006).",
     "tracking": "tests/conformance_suite/README.md (Current result)"

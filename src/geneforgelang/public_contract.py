@@ -34,7 +34,7 @@ from pathlib import Path
 from typing import Any
 
 # SemVer of the client-visible surface. Bump it with every surface change (see compare()).
-CONTRACT_VERSION = "1.2.0"
+CONTRACT_VERSION = "1.3.0"
 
 # Version of the language the parser and validator implement. v1.3.0 to v1.5.0 conformance
 # directories describe constructs the validator does not implement yet (see "grammar").

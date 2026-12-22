@@ -322,8 +322,9 @@ class EnhancedSemanticValidator:
                 pass
 
     def _collect_entity_definitions(self, ast: dict[str, Any]) -> None:
-        """Collect pathway and complex definitions for reference validation."""
+        """Collect pathway, complex, and context definitions for reference validation."""
         self.entity_registry = {}
+        self._current_context = ast.get("context") if isinstance(ast.get("context"), dict) else {}
 
         # Debug: Print AST
         print(f"AST keys: {list(ast.keys())}")
@@ -339,13 +340,14 @@ class EnhancedSemanticValidator:
                 ).add_fix("Format pathways as a dictionary mapping names to pathway definitions")
             else:
                 self.entity_registry["pathways"] = pathways
-                # Validate pathway structure
+                # Validate pathway structure (dict definition or list of gene symbols per v1.2.0)
                 for pathway_name, pathway_def in pathways.items():
-                    if not isinstance(pathway_def, dict):
+                    is_gene_list = isinstance(pathway_def, list) and all(isinstance(g, str) for g in pathway_def)
+                    if not isinstance(pathway_def, dict) and not is_gene_list:
                         self.result.add_error(
-                            f"Pathway '{pathway_name}' must be a dictionary",
+                            f"Pathway '{pathway_name}' must be a dictionary or list of gene symbols",
                             ErrorCodes.SEMANTIC_INVALID_FIELD_TYPE,
-                        ).add_fix(f"Format pathway '{pathway_name}' as a dictionary")
+                        ).add_fix(f"Format pathway '{pathway_name}' as a dictionary or list of gene symbol strings")
 
         # Collect complexes
         if "complexes" in ast:
@@ -3582,8 +3584,8 @@ class EnhancedSemanticValidator:
             ).add_fix("Format the experiment block as a YAML dictionary")
             return
 
-        # Required fields
-        required_fields = ["tool", "type"]
+        # Required fields ('type' may be omitted when 'validates_hypothesis' is provided per v1.2.0)
+        required_fields = ["tool"] if "validates_hypothesis" in experiment else ["tool", "type"]
         for field in required_fields:
             if field not in experiment:
                 error = self.result.add_error(
@@ -3604,7 +3606,7 @@ class EnhancedSemanticValidator:
 
         # Validate params if present
         if "params" in experiment:
-            self._validate_experiment_params(experiment["params"])
+            self._validate_experiment_params(experiment["params"], experiment_type=experiment.get("type"))
 
         # Check tool-type compatibility
         if "tool" in experiment and "type" in experiment:
@@ -3617,6 +3619,9 @@ class EnhancedSemanticValidator:
         # Validate hypothesis reference if present
         if "validates_hypothesis" in experiment:
             self._validate_hypothesis_reference(experiment["validates_hypothesis"])
+
+        # Core semantics: detect knockout of a gene declared ESSENTIAL in context.invariants
+        self._validate_essential_gene_viability(experiment)
 
     def _validate_hypothesis_reference(self, hypothesis_id: Any) -> None:
         """Validate hypothesis reference in experiment or analysis blocks."""
@@ -3761,7 +3766,7 @@ class EnhancedSemanticValidator:
             error.add_fix(f"Use one of: {', '.join(valid_types)}")
             error.add_context("valid_types", list(valid_types))
 
-    def _validate_experiment_params(self, params: Any) -> None:
+    def _validate_experiment_params(self, params: Any, experiment_type: Optional[str] = None) -> None:
         """Validate experiment parameters."""
         if not isinstance(params, dict):
             self.result.add_error(
@@ -3777,7 +3782,12 @@ class EnhancedSemanticValidator:
             "replicates": int,
             "target_gene": str,
             "guide_rna": str,
+            "sequence": str,
+            "target_locus": str,
         }
+
+        iupac_dna = set("ACGTRYSWKMBDHVN")
+        ambiguous_repeat_families = {"HERV-K", "HERVK", "ALU", "LINE-1", "LINE1", "L1", "SINE", "SVA"}
 
         for param_name, param_value in params.items():
             # Skip validation for parameter injection (${...} syntax)
@@ -3803,6 +3813,66 @@ class EnhancedSemanticValidator:
                     error.add_fix(f"Change '{param_name}' to a {type_names} value")
                     error.add_context("parameter", param_name)
                     error.add_context("expected_type", type_names)
+                    continue
+
+            # Core semantics: IUPAC DNA sequence validation for genomic/DNA experiment types only
+            dna_experiment_types = {"gene_editing", "dna_sequencing", "pcr", "crispr", "editing", "sequencing"}
+            if (
+                param_name == "sequence"
+                and isinstance(param_value, str)
+                and isinstance(experiment_type, str)
+                and experiment_type.strip().lower() in dna_experiment_types
+            ):
+                invalid_chars = sorted({ch for ch in param_value.upper() if ch not in iupac_dna})
+                if invalid_chars:
+                    self.result.add_error(
+                        f"Sequence contains non-IUPAC DNA characters: {', '.join(invalid_chars)}",
+                        ErrorCodes.INVALID_SEQUENCE,
+                    ).add_fix(
+                        "Use valid IUPAC DNA nucleotide characters only (A, C, G, T, R, Y, S, W, K, M, B, D, H, V, N)"
+                    )
+
+            # Core semantics: detect ambiguous multi-copy repeat locus targets without disambiguation
+            if (
+                param_name == "target_locus"
+                and isinstance(param_value, str)
+                and param_value.strip().upper() in ambiguous_repeat_families
+            ):
+                self.result.add_error(
+                    f"Target locus '{param_value}' refers to a multi-copy repeat family without copy or coordinate disambiguation",
+                    ErrorCodes.AMBIGUOUS_TARGET,
+                ).add_fix(f"Specify an unambiguous locus coordinate or unique copy identifier for '{param_value}'")
+
+    def _validate_essential_gene_viability(self, experiment: dict[str, Any]) -> None:
+        """Detect knockout experiments targeting a gene marked ESSENTIAL in context.invariants."""
+        context = getattr(self, "_current_context", None)
+        if not isinstance(context, dict):
+            return
+        invariants = context.get("invariants")
+        if not isinstance(invariants, list):
+            return
+        params = experiment.get("params")
+        if not isinstance(params, dict):
+            return
+        strategy = params.get("strategy")
+        target_gene = params.get("target_gene")
+        if not isinstance(strategy, str) or strategy.strip().lower() != "knockout":
+            return
+        if not isinstance(target_gene, str):
+            return
+        for inv in invariants:
+            if not isinstance(inv, dict):
+                continue
+            if (
+                str(inv.get("status", "")).upper() == "ESSENTIAL"
+                and str(inv.get("gene", "")).upper() == target_gene.strip().upper()
+            ):
+                self.result.add_error(
+                    f"Knockout of gene '{target_gene}' violates essentiality invariant '{inv.get('id', 'unnamed')}'",
+                    ErrorCodes.VIABILITY_VIOLATION,
+                ).add_fix(
+                    f"Use a non-lethal perturbation strategy or remove the knockout on essential gene '{target_gene}'"
+                )
 
     def _is_entity_reference(self, value: str) -> bool:
         """Check if a string value is an entity reference (e.g., pathway(UreaCycle))."""
@@ -3909,15 +3979,18 @@ class EnhancedSemanticValidator:
             ).add_fix("Format the analysis block as a YAML dictionary")
             return
 
-        # Required strategy field
-        if "strategy" not in analysis:
+        # Required strategy field (v1.2.0 allows 'tool' as an alternative to 'strategy')
+        if "strategy" not in analysis and "tool" not in analysis:
             error = self.result.add_error(
                 "Missing required field 'strategy' in analysis block",
                 ErrorCodes.SEMANTIC_MISSING_REQUIRED_FIELD,
             )
             error.add_fix("Add 'strategy: <analysis_type>' to the analysis block")
-        else:
+        elif "strategy" in analysis:
             self._validate_analysis_strategy(analysis["strategy"])
+
+        if "params" in analysis:
+            self._validate_experiment_params(analysis["params"])
 
         # Validate IO contract if present
         if "contract" in analysis:
