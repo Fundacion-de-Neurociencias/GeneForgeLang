@@ -60,12 +60,20 @@ TRACK_FEATURES = {
     "dnase": ("regulatory", "motif"),
     "regulatory": ("regulatory",),
     "regulatory_activity": ("regulatory",),
+    "promoter": ("regulatory",),
+    "enhancer": ("regulatory",),
+    "insulator": ("regulatory",),
+    "tfbs": ("motif",),
+    "motif": ("motif",),
     "gene_expression": ("gene", "transcript"),
     "expression": ("gene", "transcript"),
     "rna": ("transcript", "exon"),
     "transcript": ("transcript",),
+    "exon": ("exon",),
+    "intron": ("transcript",),
     "splicing": ("transcript", "exon", "cds"),
     "coding": ("cds",),
+    "cds": ("cds",),
     "variation": ("variation",),
 }
 
@@ -250,7 +258,15 @@ def _gnomad_frequency(variant_id: str):
         "query": GNOMAD_QUERY,
         "variables": {"variantId": variant_id, "datasetId": GNOMAD_DATASET},
     }
-    return _http_json(GNOMAD_GRAPHQL_URL, payload)
+    response = _http_json(GNOMAD_GRAPHQL_URL, payload)
+    errors = response.get("errors") if isinstance(response, dict) else None
+    if errors:
+        detail = "; ".join(
+            str(err.get("message", err)) if isinstance(err, dict) else str(err)
+            for err in errors
+        )
+        raise RuntimeError(f"gnomAD GraphQL error for {variant_id}: {detail[:400]}")
+    return response
 
 
 def _clinvar_term(variant: dict, vep_result):
