@@ -648,10 +648,14 @@ def compute_contact_map(coords: Any, threshold: float = 8.0) -> Any:
         threshold: Distance threshold in Angstroms (default: 8.0).
 
     Returns:
-        Binary contact map of shape [N, N] where 1 indicates contact and 0 indicates no contact.
+        Binary contact map of shape [N, N] where True indicates contact.
     """
     import numpy as np
 
-    dist_matrix = compute_pairwise_distances(coords)
-    contact_map = (dist_matrix <= threshold).astype(np.int8)
+    # Compute pairwise distances
+    distances = compute_pairwise_distances(coords)
+
+    # Create binary contact map
+    contact_map = distances <= threshold
+
     return contact_map
