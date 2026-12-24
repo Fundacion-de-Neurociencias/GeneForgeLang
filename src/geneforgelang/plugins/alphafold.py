@@ -5,6 +5,14 @@ that suggests AlphaFold. It now re-exports the single implementation so that
 the provenance label and the warning exist in one place.
 """
 
-from geneforgelang.plugins.alpha_genome import AlphaGenomePlugin
+try:
+    from geneforgelang.plugins.alpha_genome import AlphaGenomePlugin
+except ImportError as exc:  # pragma: no cover - fail closed, never fake a plugin
+    raise RuntimeError(
+        "geneforgelang.plugins.alphafold is a compatibility alias for the "
+        "single AlphaGenome implementation in "
+        "geneforgelang.plugins.alpha_genome, which could not be imported: "
+        "{}".format(exc)
+    ) from exc
 
 __all__ = ["AlphaGenomePlugin"]
