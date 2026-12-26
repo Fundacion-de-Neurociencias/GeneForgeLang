@@ -18,7 +18,9 @@ import importlib
 import io
 import json
 import logging
+import os
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -87,6 +89,11 @@ query VariantFrequency($variantId: String!, $datasetId: DatasetId!) {
 }
 """
 
+# Transient upstream conditions worth retrying before failing closed.
+_RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
+_MAX_ATTEMPTS = 3
+_RETRY_BACKOFF_SECONDS = 1.5
+
 
 def _import_optional(module_name: str, distribution: str):
     """Import an optional engine or fail closed with a clear message."""
@@ -99,24 +106,51 @@ def _import_optional(module_name: str, distribution: str):
         ) from exc
 
 
-def _http_json(url: str, payload=None, timeout: int = REQUEST_TIMEOUT):
-    headers = {"Accept": "application/json"}
+def _http_json(url: str, payload=None, timeout: int = REQUEST_TIMEOUT,
+               attempts: int = _MAX_ATTEMPTS):
+    """Perform a JSON request against a public service, retrying transient errors."""
+    headers = {
+        "Accept": "application/json",
+        "User-Agent": f"{EUTILS_TOOL}/alpha_genome",
+    }
     data = None
     if payload is not None:
         data = json.dumps(payload).encode("utf-8")
         headers["Content-Type"] = "application/json"
 
-    request = urllib.request.Request(url, data=data, headers=headers)
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            body = response.read().decode("utf-8", "replace")
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", "replace").strip()
-        raise RuntimeError(
-            f"HTTP {exc.code} error from {url}: {detail[:400] or exc.reason}"
-        ) from exc
-    except urllib.error.URLError as exc:
-        raise RuntimeError(f"Could not reach {url}: {exc.reason}") from exc
+    last_error = None
+    for attempt in range(1, max(1, attempts) + 1):
+        request = urllib.request.Request(url, data=data, headers=headers)
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                body = response.read().decode("utf-8", "replace")
+            break
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", "replace").strip()
+            message = f"HTTP {exc.code} error from {url}: {detail[:400] or exc.reason}"
+            if exc.code in _RETRY_STATUSES and attempt < max(1, attempts):
+                last_error = RuntimeError(message)
+                delay = _RETRY_BACKOFF_SECONDS * attempt
+                logger.warning(
+                    "Transient failure for %s (attempt %d/%d); retrying in %.1fs",
+                    url, attempt, max(1, attempts), delay,
+                )
+                time.sleep(delay)
+                continue
+            raise RuntimeError(message) from exc
+        except urllib.error.URLError as exc:
+            if attempt < max(1, attempts):
+                last_error = RuntimeError(f"Could not reach {url}: {exc.reason}")
+                delay = _RETRY_BACKOFF_SECONDS * attempt
+                logger.warning(
+                    "Unreachable service %s (attempt %d/%d); retrying in %.1fs",
+                    url, attempt, max(1, attempts), delay,
+                )
+                time.sleep(delay)
+                continue
+            raise RuntimeError(f"Could not reach {url}: {exc.reason}") from exc
+    else:  # pragma: no cover - defensive; loop always breaks or raises
+        raise last_error or RuntimeError(f"Request to {url} failed.")
 
     if not body.strip():
         return {}
@@ -133,6 +167,19 @@ def _ensembl_get(path: str, params: dict = None):
     return _http_json(url)
 
 
+def _eutils_url(path: str, params: dict) -> str:
+    """Build an NCBI E-utilities URL carrying the required tool attribution."""
+    query = {
+        "tool": EUTILS_TOOL,
+        "email": os.environ.get("GENEFORGELANG_CONTACT", "geneforgelang@localhost"),
+    }
+    api_key = os.environ.get("NCBI_API_KEY")
+    if api_key:
+        query["api_key"] = api_key
+    query.update(params)
+    return f"{NCBI_EUTILS_BASE}/{path}?{urllib.parse.urlencode(query)}"
+
+
 def _read_sequence(params: dict):
     """Validate/normalise the input sequence with Biopython."""
     bio = _import_optional("Bio", "biopython")
@@ -142,6 +189,8 @@ def _read_sequence(params: dict):
         raise ValueError("Parameter 'sequence' is required for predict_functional_tracks.")
     if isinstance(raw, (bytes, bytearray)):
         raw = raw.decode("utf-8")
+    if isinstance(raw, (list, tuple)):
+        raw = "".join(str(part) for part in raw)
     text = str(raw)
 
     if text.lstrip().startswith(">"):
@@ -288,18 +337,18 @@ def _clinvar_term(variant: dict, vep_result):
 
 
 def _clinvar_records(term: str):
-    search_url = (
-        f"{NCBI_EUTILS_BASE}/esearch.fcgi?db=clinvar&retmode=json&usehistory=n&term="
-        + urllib.parse.quote(term)
+    search_url = _eutils_url(
+        "esearch.fcgi",
+        {"db": "clinvar", "retmode": "json", "usehistory": "n", "term": term},
     )
     search = _http_json(search_url)
     ids = (search.get("esearchresult") or {}).get("idlist") or []
     if not ids:
         return []
 
-    summary_url = (
-        f"{NCBI_EUTILS_BASE}/esummary.fcgi?db=clinvar&retmode=json&id="
-        + ",".join(ids[:20])
+    summary_url = _eutils_url(
+        "esummary.fcgi",
+        {"db": "clinvar", "retmode": "json", "id": ",".join(ids[:20])},
     )
     summary = _http_json(summary_url)
     result = summary.get("result") or {}
