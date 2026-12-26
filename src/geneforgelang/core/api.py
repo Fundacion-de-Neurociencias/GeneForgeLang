@@ -24,6 +24,7 @@ Example:
 from __future__ import annotations
 
 import contextlib
+import importlib
 import logging
 from typing import Any, Union, cast
 
@@ -68,9 +69,32 @@ except ImportError:
     HAS_GRAMMAR_PARSER = False
     parse_gfl_grammar = None  # type: ignore
 
+
+# Plugin modules that self-register their generators/optimizers at import time.
+# Importing them eagerly makes ``list_available_plugins`` and the execution engine
+# observe the bundled plugins without requiring the caller to import them first.
+_PLUGIN_MODULES: tuple[str, ...] = (
+    "geneforgelang.plugins",
+    "geneforgelang.plugins.example_plugins",
+    "geneforgelang.plugins.builtin",
+)
+
+
+def _auto_register_plugins() -> None:
+    """Import bundled plugin modules so their plugins register themselves.
+
+    Missing optional plugin modules are reported at debug level rather than
+    silently ignored, so that an incomplete installation is diagnosable.
+    """
+    for module_name in _PLUGIN_MODULES:
+        try:
+            importlib.import_module(module_name)
+        except ImportError as exc:  # pragma: no cover - depends on install extras
+            logging.debug("Optional plugin module %r unavailable: %s", module_name, exc)
+
+
 # Auto-register example plugins to ensure they're available
-with contextlib.suppress(ImportError):
-    pass
+_auto_register_plugins()
 
 
 def parse(text: str, use_grammar: bool = False, filename: str = "<input>") -> dict[str, Any]:
@@ -622,8 +646,24 @@ def get_api_info() -> dict[str, Any]:
     return info
 
 
+def _require_numpy():
+    """Return the NumPy module or fail closed with an actionable error."""
+    try:
+        import numpy as np
+    except ImportError as exc:  # pragma: no cover - depends on install extras
+        raise RuntimeError(
+            "NumPy is required for structural computations but is not installed. "
+            "Install it with `pip install numpy`."
+        ) from exc
+    return np
+
+
 def compute_pairwise_distances(coords: Any) -> Any:
     """Compute pairwise Euclidean distance matrix for 3D atomic coordinates.
+
+    Uses ``scipy.spatial.distance.cdist`` when SciPy is available and falls back
+    to an exact NumPy broadcasting computation otherwise. The diagonal is exactly
+    zero (no numerical epsilon is injected into the metric).
 
     Args:
         coords: Array-like of shape [N, 3] representing 3D spatial points.
@@ -631,13 +671,22 @@ def compute_pairwise_distances(coords: Any) -> Any:
     Returns:
         Distance matrix of shape [N, N].
     """
-    import numpy as np
+    np = _require_numpy()
 
-    arr = np.asarray(coords, dtype=np.float32)
+    arr = np.asarray(coords, dtype=np.float64)
     if arr.ndim != 2 or arr.shape[-1] != 3:
         raise ValueError(f"Expected coordinates shape [N, 3], got {arr.shape}")
+
+    try:
+        from scipy.spatial.distance import cdist
+    except ImportError:
+        cdist = None
+
+    if cdist is not None:
+        return cdist(arr, arr, metric="euclidean")
+
     diff = arr[:, np.newaxis, :] - arr[np.newaxis, :, :]
-    return np.sqrt(np.sum(diff**2, axis=-1) + 1e-8)
+    return np.sqrt(np.einsum("ijk,ijk->ij", diff, diff))
 
 
 def compute_contact_map(coords: Any, threshold: float = 8.0) -> Any:
@@ -650,8 +699,6 @@ def compute_contact_map(coords: Any, threshold: float = 8.0) -> Any:
     Returns:
         Binary contact map of shape [N, N] where True indicates contact.
     """
-    import numpy as np
-
     # Compute pairwise distances
     distances = compute_pairwise_distances(coords)
 
