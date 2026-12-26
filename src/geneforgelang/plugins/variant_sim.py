@@ -217,7 +217,9 @@ class VariantSimulationPlugin:
                 "table. Install it with `pip install biopython`."
             ) from exc
 
-        table = dict(CodonTable.unambiguous_dna_by_id[1].forward_table)
+        standard_table = CodonTable.unambiguous_dna_by_id[1]
+        table = dict(standard_table.forward_table)
+        stop_codons = set(standard_table.stop_codons)
         if genetic_code:
             for codon, amino_acid in genetic_code.items():
                 table[str(codon).upper()] = amino_acid
@@ -233,6 +235,8 @@ class VariantSimulationPlugin:
             codon = dna_sequence[index:index + 3].upper()
             if codon in table:
                 protein.append(str(table[codon]))
+            elif codon in stop_codons:
+                protein.append("*")
             elif set(codon) <= set("NRSWKMYHBVD"):
                 # IUPAC one-letter code for an undetermined amino acid.
                 protein.append("X")
