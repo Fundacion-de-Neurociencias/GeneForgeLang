@@ -119,6 +119,7 @@ def _http_json(url: str, payload=None, timeout: int = REQUEST_TIMEOUT,
         headers["Content-Type"] = "application/json"
 
     last_error = None
+    body = ""
     for attempt in range(1, max(1, attempts) + 1):
         request = urllib.request.Request(url, data=data, headers=headers)
         try:
