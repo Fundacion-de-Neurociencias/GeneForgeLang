@@ -290,7 +290,6 @@ def infer(
                 logging.warning(f"Enhanced inference failed, using legacy: {e}")
 
         # Legacy inference path
-        _ = default_rules  # noqa: F401 (documented side-channel)
         return engine.predict_effect(ast, enhanced=False)
 
 
@@ -596,7 +595,8 @@ def list_available_plugins() -> dict[str, list[str]]:
             "generators": list(generators.keys()),
             "optimizers": list(optimizers.keys()),
         }
-    except ImportError:
+    except ImportError as exc:  # pragma: no cover - depends on install extras
+        logging.debug("Plugin registry unavailable: %s", exc)
         return {"generators": [], "optimizers": []}
 
 
@@ -640,8 +640,8 @@ def get_api_info() -> dict[str, Any]:
 
         engine = get_inference_engine()
         info["inference_models"] = engine.list_models()
-    except ImportError:
-        pass
+    except ImportError as exc:  # pragma: no cover - optional engine
+        logging.debug("Enhanced inference engine unavailable: %s", exc)
 
     return info
 
@@ -699,6 +699,11 @@ def compute_contact_map(coords: Any, threshold: float = 8.0) -> Any:
     Returns:
         Binary contact map of shape [N, N] where True indicates contact.
     """
+    np = _require_numpy()
+
+    if not np.isfinite(threshold) or threshold <= 0.0:
+        raise ValueError(f"Contact threshold must be a positive finite value, got {threshold!r}")
+
     # Compute pairwise distances
     distances = compute_pairwise_distances(coords)
 
