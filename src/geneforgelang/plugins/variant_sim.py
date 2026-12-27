@@ -62,6 +62,11 @@ class VariantSimulationPlugin:
             raise FileNotFoundError(f"simulate_variant_effect.py not found at {module_path}")
 
         spec = importlib.util.spec_from_file_location("simulate_variant_effect", module_path)
+        if spec is None or spec.loader is None:
+            raise DependencyMissingError(
+                f"Could not build an import specification for {module_path}; the "
+                "sequence simulation engine cannot be loaded."
+            )
         module = importlib.util.module_from_spec(spec)
         sys.modules["simulate_variant_effect"] = module
         spec.loader.exec_module(module)
