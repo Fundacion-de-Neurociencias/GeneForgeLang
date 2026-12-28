@@ -316,6 +316,10 @@ def _gnomad_frequency(variant_id: str):
             for err in errors
         )
         raise RuntimeError(f"gnomAD GraphQL error for {variant_id}: {detail[:400]}")
+    if not isinstance(response, dict):
+        raise RuntimeError(
+            f"Unexpected gnomAD response type for {variant_id}: {type(response).__name__}"
+        )
     return response
 
 
