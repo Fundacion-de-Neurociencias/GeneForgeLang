@@ -192,6 +192,7 @@ def _validate_sequence(sequence: str) -> dict[str, Any]:
             "Biopython is installed but 'Bio.SeqUtils' is unavailable; reinstall "
             "biopython to compute sequence properties."
         ) from exc
+
     molecular_weight = getattr(seq_utils, "molecular_weight", None)
     if callable(molecular_weight):
         for seq_type in ("protein", "DNA"):
@@ -200,6 +201,14 @@ def _validate_sequence(sequence: str) -> dict[str, Any]:
                 break
             except (TypeError, ValueError):
                 continue
+
+    gc_fraction = getattr(seq_utils, "gc_fraction", None)
+    if callable(gc_fraction):
+        try:
+            report["gc_fraction"] = float(gc_fraction(seq))
+        except (TypeError, ValueError):
+            pass
+
     return report
 
 
