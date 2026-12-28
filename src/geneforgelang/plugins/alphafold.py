@@ -15,4 +15,11 @@ except ImportError as exc:  # pragma: no cover - fail closed, never fake a plugi
         "{}".format(exc)
     ) from exc
 
+if not isinstance(AlphaGenomePlugin, type):  # pragma: no cover - defensive
+    raise RuntimeError(
+        "geneforgelang.plugins.alphafold expected "
+        "geneforgelang.plugins.alpha_genome.AlphaGenomePlugin to be a plugin "
+        "class, got {!r}.".format(AlphaGenomePlugin)
+    )
+
 __all__ = ["AlphaGenomePlugin"]
