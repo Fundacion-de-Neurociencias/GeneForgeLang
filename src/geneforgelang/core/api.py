@@ -42,6 +42,28 @@ from geneforgelang.plugins.plugin_registry import PluginRegistry
 from geneforgelang.public_contract import CONTRACT_VERSION, GRAMMAR_VERSION
 from geneforgelang.utils.prob_rules import default_rules
 
+
+class DependencyMissingError(ImportError, RuntimeError):
+    """Raised when a required optional dependency or engine is unavailable.
+
+    Subclasses both :class:`ImportError` (so pre-existing ``except ImportError``
+    handlers keep working) and :class:`RuntimeError` (so a missing environment
+    surfaces as an explicit runtime failure instead of a silent fallback).
+    """
+
+
+_EXECUTION_INSTALL_HINT = (
+    "Install the execution extras (for example `pip install geneforgelang[execution]`) "
+    "or make ``geneforgelang.core.execution`` importable."
+)
+_GRAMMAR_INSTALL_HINT = "Install the grammar parser dependency with `pip install ply`."
+
+
+def _missing_dependency(component: str, install_hint: str) -> DependencyMissingError:
+    """Build an actionable error for a missing optional component."""
+    return DependencyMissingError(f"{component} is not available in this installation. {install_hint}")
+
+
 # Optional execution engine import
 try:
     from geneforgelang.core.execution import (
@@ -52,22 +74,50 @@ try:
     )
 
     HAS_EXECUTION_ENGINE = True
-except ImportError:
+    _EXECUTION_IMPORT_ERROR: BaseException | None = None
+except ImportError as _exc:
     HAS_EXECUTION_ENGINE = False
-    # Type: ignore for conditional assignments
-    execute_gfl_ast = None  # type: ignore
-    validate_execution_requirements = None  # type: ignore
-    ExecutionError = None  # type: ignore
-    GFLExecutionEngine = None  # type: ignore
+    _EXECUTION_IMPORT_ERROR = _exc
+
+    class ExecutionError(DependencyMissingError):  # type: ignore
+        """Fail-closed stand-in for the real execution error type."""
+
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(_missing_dependency("The GFL execution engine", _EXECUTION_INSTALL_HINT))
+
+    class GFLExecutionEngine:  # type: ignore
+        """Fail-closed stand-in for the real execution engine."""
+
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            raise _missing_dependency("The GFL execution engine", _EXECUTION_INSTALL_HINT)
+
+    def execute_gfl_ast(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        """Unavailable stand-in; calling it fails closed."""
+        raise _missing_dependency("The GFL execution engine", _EXECUTION_INSTALL_HINT) from _EXECUTION_IMPORT_ERROR
+
+    def validate_execution_requirements(*args: Any, **kwargs: Any) -> list[str]:
+        """Unavailable stand-in; calling it fails closed."""
+        raise _missing_dependency("The GFL execution engine", _EXECUTION_INSTALL_HINT) from _EXECUTION_IMPORT_ERROR
 
 # Optional grammar parser import
 try:
     from geneforgelang.utils.grammar_parser import GFLSyntaxError, parse_gfl_grammar
 
     HAS_GRAMMAR_PARSER = True
-except ImportError:
+    _GRAMMAR_IMPORT_ERROR: BaseException | None = None
+except ImportError as _exc:
     HAS_GRAMMAR_PARSER = False
-    parse_gfl_grammar = None  # type: ignore
+    _GRAMMAR_IMPORT_ERROR = _exc
+
+    class GFLSyntaxError(DependencyMissingError):  # type: ignore
+        """Fail-closed stand-in for the grammar parser syntax error type."""
+
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(_missing_dependency("The GFL grammar parser", _GRAMMAR_INSTALL_HINT))
+
+    def parse_gfl_grammar(*args: Any, **kwargs: Any) -> Any:
+        """Unavailable stand-in; calling it fails closed."""
+        raise _missing_dependency("The GFL grammar parser", _GRAMMAR_INSTALL_HINT) from _GRAMMAR_IMPORT_ERROR
 
 
 # Plugin modules that self-register their generators/optimizers at import time.
@@ -118,7 +168,7 @@ def parse(text: str, use_grammar: bool = False, filename: str = "<input>") -> di
         yaml.YAMLError: If YAML parsing fails (legacy parser).
         GFLSyntaxError: If grammar parsing fails (grammar parser).
         ValueError: If the input text is empty or malformed.
-        ImportError: If grammar parser is requested but PLY is not available.
+        DependencyMissingError: If grammar parser is requested but PLY is not available.
 
     Example:
         YAML-based parsing (legacy):
@@ -143,8 +193,8 @@ def parse(text: str, use_grammar: bool = False, filename: str = "<input>") -> di
     """
     with get_monitor().time_operation("api_parse"):
         if use_grammar:
-            if not HAS_GRAMMAR_PARSER or parse_gfl_grammar is None:
-                raise ImportError("Grammar parser not available. Install PLY dependency.")
+            if not HAS_GRAMMAR_PARSER:
+                raise _missing_dependency("The GFL grammar parser", _GRAMMAR_INSTALL_HINT)
 
             parse_result = parse_gfl_grammar(text, filename)
 
@@ -392,8 +442,12 @@ def infer_enhanced(ast: dict[str, Any], model_name: str = "heuristic", explain: 
             "model_used": model_name,
         }
 
-    except ImportError:
-        raise ImportError("Enhanced inference engine not available")
+    except ImportError as exc:
+        raise DependencyMissingError(
+            "The enhanced inference engine is not available in this installation. "
+            "Install the inference extras or ensure "
+            "``geneforgelang.core.enhanced_inference_engine`` is importable."
+        ) from exc
 
 
 def compare_inference_models(ast: dict[str, Any], model_names: list[str] | None = None) -> dict[str, Any]:
@@ -431,8 +485,12 @@ def compare_inference_models(ast: dict[str, Any], model_names: list[str] | None 
             "available_models": enhanced_engine.list_models(),
         }
 
-    except ImportError:
-        raise ImportError("Enhanced inference engine not available")
+    except ImportError as exc:
+        raise DependencyMissingError(
+            "The enhanced inference engine is not available in this installation. "
+            "Install the inference extras or ensure "
+            "``geneforgelang.core.enhanced_inference_engine`` is importable."
+        ) from exc
 
 
 def execute(
@@ -508,7 +566,7 @@ def execute(
         Best parameters: {'temperature': 37.2, 'concentration': 75.5}
     """
     if not HAS_EXECUTION_ENGINE:
-        raise ImportError("Execution engine not available. Plugin system may not be properly installed.")
+        raise _missing_dependency("The GFL execution engine", _EXECUTION_INSTALL_HINT)
 
     with get_monitor().time_operation("api_execute"):
         if validate_first:
@@ -524,17 +582,13 @@ def execute(
                 raise ValueError(f"AST validation failed: {error_msg}")
 
             # Validate plugin requirements
-            if validate_execution_requirements is not None:
-                plugin_errors = validate_execution_requirements(ast, registry)
-                if plugin_errors:
-                    error_msg = "; ".join(plugin_errors)
-                    raise ValueError(f"Plugin requirements not met: {error_msg}")
+            plugin_errors = validate_execution_requirements(ast, registry)
+            if plugin_errors:
+                error_msg = "; ".join(plugin_errors)
+                raise ValueError(f"Plugin requirements not met: {error_msg}")
 
         # Execute workflow
-        if execute_gfl_ast is not None:
-            return execute_gfl_ast(ast, registry, allow_simulated)
-        else:
-            raise ImportError("Execution engine not properly initialized")
+        return execute_gfl_ast(ast, registry, allow_simulated)
 
 
 def validate_plugins(ast: dict[str, Any]) -> list[str]:
@@ -562,10 +616,7 @@ def validate_plugins(ast: dict[str, Any]) -> list[str]:
     if not HAS_EXECUTION_ENGINE:
         return ["Execution engine not available"]
 
-    if validate_execution_requirements is not None:
-        return validate_execution_requirements(ast)
-    else:
-        return ["Plugin validation system not available"]
+    return validate_execution_requirements(ast)
 
 
 def list_available_plugins() -> dict[str, list[str]]:
