@@ -81,6 +81,16 @@ class SampleMetadataAuditor:
                 "(cite PMID, DOI, or ProteomeXchange record)."
             )
 
+        for citation in contract.source_citations:
+            cleaned = str(citation).strip()
+            if not cleaned:
+                violations.append("source_citations contains an empty citation entry.")
+            elif _SYNTHETIC_PLACEHOLDER_PATTERN.match(cleaned):
+                violations.append(
+                    f"source_citations entry '{cleaned}' is a placeholder; "
+                    "cite a real PMID, DOI, or ProteomeXchange record."
+                )
+
         if not contract.samples:
             violations.append("samples must contain at least one SDRFSampleEntry.")
 
