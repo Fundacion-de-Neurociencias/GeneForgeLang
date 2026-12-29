@@ -362,6 +362,10 @@ def parse_enhanced(text: str, use_grammar: bool = True, filename: str = "<input>
         - Detailed error information with locations
         - Suggested fixes for common issues
 
+    Raises:
+        DependencyMissingError: If grammar parsing is requested but the grammar
+            parser dependency is not installed.
+
     Example:
         >>> result = parse_enhanced('''
         ... experiment:
@@ -375,7 +379,9 @@ def parse_enhanced(text: str, use_grammar: bool = True, filename: str = "<input>
         ...             print(f"  Suggestion: {fix.description}")
     """
     with get_monitor().time_operation("api_parse_enhanced"):
-        if use_grammar and HAS_GRAMMAR_PARSER:
+        if use_grammar:
+            if not HAS_GRAMMAR_PARSER:
+                raise _missing_dependency("The GFL grammar parser", _GRAMMAR_INSTALL_HINT)
             return parse_gfl_grammar(text, filename)
         else:
             # Fallback to YAML parser with basic error wrapping
@@ -554,11 +560,11 @@ def execute(
         ...   budget:
         ...     max_experiments: 20
         ...   run:
-        ...     experiment:
-        ...       tool: CRISPR_cas9
-        ...       params:
-        ...         temp: ${temperature}
-        ...         conc: ${concentration}
+        ...       experiment:
+        ...         tool: CRISPR_cas9
+        ...         params:
+        ...           temp: ${temperature}
+        ...           conc: ${concentration}
         ... ''')
         >>> result = execute(ast)
         >>> best = result['optimize']['best_parameters']
@@ -600,6 +606,9 @@ def validate_plugins(ast: dict[str, Any]) -> list[str]:
     Returns:
         List of validation error messages (empty if all plugins available)
 
+    Raises:
+        DependencyMissingError: If the execution engine is not installed.
+
     Example:
         >>> ast = parse('''
         ... design:
@@ -614,7 +623,7 @@ def validate_plugins(ast: dict[str, Any]) -> list[str]:
         Missing plugins: Design model 'NonExistentModel' not available
     """
     if not HAS_EXECUTION_ENGINE:
-        return ["Execution engine not available"]
+        raise _missing_dependency("The GFL execution engine", _EXECUTION_INSTALL_HINT)
 
     return validate_execution_requirements(ast)
 
@@ -626,6 +635,10 @@ def list_available_plugins() -> dict[str, list[str]]:
         Dictionary with 'generators' and 'optimizers' keys containing
         lists of available plugin names.
 
+    Raises:
+        DependencyMissingError: If the execution engine or plugin registry is
+            not installed.
+
     Example:
         >>> plugins = list_available_plugins()
         >>> print(f"Available generators: {plugins['generators']}")
@@ -634,7 +647,7 @@ def list_available_plugins() -> dict[str, list[str]]:
         Available optimizers: ['BayesianOptimizer']
     """
     if not HAS_EXECUTION_ENGINE:
-        return {"generators": [], "optimizers": []}
+        raise _missing_dependency("The GFL execution engine", _EXECUTION_INSTALL_HINT)
 
     try:
         from geneforgelang.plugins import get_available_generators, get_available_optimizers
@@ -647,8 +660,7 @@ def list_available_plugins() -> dict[str, list[str]]:
             "optimizers": list(optimizers.keys()),
         }
     except ImportError as exc:  # pragma: no cover - depends on install extras
-        logging.debug("Plugin registry unavailable: %s", exc)
-        return {"generators": [], "optimizers": []}
+        raise _missing_dependency("The GFL plugin registry", _EXECUTION_INSTALL_HINT) from exc
 
 
 def get_api_info() -> dict[str, Any]:
