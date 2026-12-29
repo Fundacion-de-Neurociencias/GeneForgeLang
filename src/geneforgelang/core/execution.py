@@ -152,7 +152,14 @@ def _resolve_ensembl_gene(identifier: str) -> dict[str, Any]:
         ("lookup_id", "lookup", "get_gene", "fetch_gene", "gene"),
         (identifier,),
     )
-    return _as_mapping(record, identifier)
+    resolved = _as_mapping(record, identifier)
+    if not resolved:
+        raise ExecutionError(
+            f"Ensembl engine returned no record for '{identifier}'; refusing to "
+            "continue with ungrounded reference data."
+        )
+    resolved.setdefault("identifier", identifier)
+    return resolved
 
 
 def _fetch_clinvar_records(query: str) -> list[dict[str, Any]]:
@@ -179,8 +186,12 @@ def _fetch_gnomad_frequencies(query: str) -> list[dict[str, Any]]:
 
 def _validate_sequence(sequence: str) -> dict[str, Any]:
     """Validate and characterise a sequence with Biopython's ``Bio.Seq``."""
+    text = str(sequence).strip()
+    if not text:
+        raise ExecutionError("Empty sequence supplied for grounding; nothing to validate.")
+
     bio = _load_external_engine("biopython")
-    seq = bio.Seq(str(sequence))
+    seq = bio.Seq(text)
     report: dict[str, Any] = {
         "length": len(seq),
         "alphabet": str(getattr(seq, "alphabet", "")),
