@@ -161,11 +161,22 @@ def _http_json(url: str, payload=None, timeout: int = REQUEST_TIMEOUT,
         raise RuntimeError(f"Non-JSON response from {url}: {body[:200]}") from exc
 
 
+def _json_payload(response, url: str, expected=(dict, list)):
+    """Validate that a service response has the expected JSON shape."""
+    if not isinstance(response, expected):
+        raise RuntimeError(
+            f"Unexpected response from {url}: expected "
+            f"{' or '.join(t.__name__ for t in expected)}, "
+            f"got {type(response).__name__}."
+        )
+    return response
+
+
 def _ensembl_get(path: str, params: dict = None):
     url = ENSEMBL_REST_BASE + path
     if params:
         url += ("&" if "?" in url else "?") + urllib.parse.urlencode(params)
-    return _http_json(url)
+    return _json_payload(_http_json(url), url)
 
 
 def _eutils_url(path: str, params: dict) -> str:
@@ -346,7 +357,7 @@ def _clinvar_records(term: str):
         "esearch.fcgi",
         {"db": "clinvar", "retmode": "json", "usehistory": "n", "term": term},
     )
-    search = _http_json(search_url)
+    search = _json_payload(_http_json(search_url), search_url)
     ids = (search.get("esearchresult") or {}).get("idlist") or []
     if not ids:
         return []
@@ -355,7 +366,7 @@ def _clinvar_records(term: str):
         "esummary.fcgi",
         {"db": "clinvar", "retmode": "json", "id": ",".join(ids[:20])},
     )
-    summary = _http_json(summary_url)
+    summary = _json_payload(_http_json(summary_url), summary_url)
     result = summary.get("result") or {}
     records = []
     for uid in result.get("uids", []):
@@ -488,6 +499,12 @@ class AlphaGenomePlugin:
             data = _ensembl_get(path, {"expand": 1})
         except RuntimeError as exc:
             return {"source": "ensembl_rest", "status": "unavailable", "error": str(exc)}
+        if not isinstance(data, dict):
+            return {
+                "source": "ensembl_rest",
+                "status": "unavailable",
+                "error": f"Unexpected Ensembl lookup response: {type(data).__name__}",
+            }
         return {
             "source": "ensembl_rest",
             "ensembl_gene_id": data.get("id"),
@@ -536,4 +553,18 @@ class AlphaGenomePlugin:
         return results
 
 
-__all__ = ["AlphaGenomePlugin", "DependencyMissingError"]
+__all__ = [
+    "AlphaGenomePlugin",
+    "DependencyMissingError",
+    "PROVENANCE",
+    "ENSEMBL_REST_BASE",
+    "GNOMAD_GRAPHQL_URL",
+    "GNOMAD_DATASET",
+    "GNOMAD_QUERY",
+    "NCBI_EUTILS_BASE",
+    "EUTILS_TOOL",
+    "REQUEST_TIMEOUT",
+    "DNA_ALPHABET",
+    "REGION_RE",
+    "TRACK_FEATURES",
+]
