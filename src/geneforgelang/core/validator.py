@@ -188,6 +188,8 @@ class EnhancedSemanticValidator:
             "nc_structure",
             "non_canonical_translation",
             "recoding_profile",
+            "structural_search",
+            "foldseek_query",
             "loci",
         }
         found_blocks = set(ast.keys()) & main_blocks
@@ -315,6 +317,8 @@ class EnhancedSemanticValidator:
                 self._validate_non_canonical_na_block(block_content)
             elif block_name in ("non_canonical_translation", "recoding_profile"):
                 self._validate_non_canonical_translation_block(block_content)
+            elif block_name in ("structural_search", "foldseek_query"):
+                self._validate_structural_search_block(block_content)
             elif block_name == "loci":
                 self._validate_loci_block(block_content)
             elif block_name == "pathways":
@@ -3481,6 +3485,44 @@ class EnhancedSemanticValidator:
                 ).add_fix("Disable synonymous_codon_hmac or use standard 3-nt canonical codons")
 
         self._store_block_contract("non_canonical_translation", block)
+
+    def _validate_structural_search_block(self, block: Any) -> None:
+        """Validate structural_search / foldseek_query block (3Di homology search)."""
+        from geneforgelang.core.gftypes import StructuralSearchContract
+        from geneforgelang.core.structural_search import StructuralSearchAuditor
+
+        if hasattr(block, "to_dict"):
+            block = block.to_dict()
+
+        if not isinstance(block, dict):
+            self.result.add_error(
+                "structural_search block must be a dictionary or StructuralSearchContract",
+                ErrorCodes.SEMANTIC_INVALID_FIELD_TYPE,
+            ).add_fix(
+                "Format structural_search as a dictionary with contract_id, query_structure, search_mode, and databases"
+            )
+            return
+
+        contract_id = block.get("contract_id", block.get("name"))
+        if not contract_id or not str(contract_id).strip():
+            self.result.add_error(
+                "structural_search block must define a non-empty 'contract_id'",
+                ErrorCodes.SEMANTIC_MISSING_REQUIRED_FIELD,
+            ).add_fix("Provide a unique identifier string for contract_id")
+
+        contract = StructuralSearchContract.from_dict(block)
+        report = StructuralSearchAuditor.audit(contract)
+
+        for violation in report.violations:
+            self.result.add_error(
+                violation,
+                ErrorCodes.SEMANTIC_CONTRACT_MISMATCH,
+            ).add_fix(
+                "Provide a valid .pdb/.cif/.mmcif structure or '${step.output}' handle, "
+                "allowlisted databases, and compliant structural hit thresholds"
+            )
+
+        self._store_block_contract("structural_search", block)
 
     def _store_block_contract(self, block_name: str, contract: dict[str, Any]) -> None:
         """Store block contract in symbol table for compatibility checking."""

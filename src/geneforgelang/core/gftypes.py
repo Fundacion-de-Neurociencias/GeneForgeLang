@@ -371,6 +371,7 @@ class GFLAST:
     cell_alignment: Any | None = None
     non_canonical_na: Any | None = None
     non_canonical_translation: Any | None = None
+    structural_search: Any | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -517,6 +518,12 @@ class GFLAST:
                 self.non_canonical_translation.to_dict()
                 if hasattr(self.non_canonical_translation, "to_dict")
                 else self.non_canonical_translation
+            )
+        if self.structural_search is not None:
+            result["structural_search"] = (
+                self.structural_search.to_dict()
+                if hasattr(self.structural_search, "to_dict")
+                else self.structural_search
             )
         if self.metadata:
             result["metadata"] = self.metadata
@@ -1005,6 +1012,19 @@ class GFLAST:
                 ast.non_canonical_translation = nt_data
             elif isinstance(nt_data, dict):
                 ast.non_canonical_translation = NonCanonicalTranslationContract.from_dict(nt_data)
+
+        if "structural_search" in data:
+            ss_data = data["structural_search"]
+            if isinstance(ss_data, StructuralSearchContract):
+                ast.structural_search = ss_data
+            elif isinstance(ss_data, dict):
+                ast.structural_search = StructuralSearchContract.from_dict(ss_data)
+        elif "foldseek_query" in data:
+            ss_data = data["foldseek_query"]
+            if isinstance(ss_data, StructuralSearchContract):
+                ast.structural_search = ss_data
+            elif isinstance(ss_data, dict):
+                ast.structural_search = StructuralSearchContract.from_dict(ss_data)
 
         if "metadata" in data:
             ast.metadata = dict(data["metadata"])
@@ -7964,6 +7984,149 @@ class NonCanonicalTranslationContract:
         )
 
 
+# 3Di Structural Homology Search Contract (Foldseek / Foldseek-Multimer)
+class StructuralSearchMode(str, Enum):
+    """Foldseek 3Di structural search mode (monomer or multimer complex)."""
+
+    MONOMER_3DI = "monomer_3di"
+    MULTIMER_COMPLEX = "multimer_complex"
+
+
+class FoldseekDatabase(str, Enum):
+    """Supported target databases for 3Di structural homology search."""
+
+    AFDB50 = "afdb50"
+    AFDB_SWISSPROT = "afdb-swissprot"
+    PDB100 = "pdb100"
+    BFVD = "bfvd"
+    MGNIFY_ESM30 = "mgnify_esm30"
+    CATH50 = "cath50"
+    GMGCL_ID = "gmgcl_id"
+    BFMD = "bfmd"
+    AFDB_PROTEOME = "afdb-proteome"
+
+
+@dataclass
+class StructuralSearchHit:
+    """Single reconciled 3Di structural homology match."""
+
+    target_id: str
+    database: FoldseekDatabase | str
+    prob: float
+    evalue: float
+    tm_score: float = 0.0
+    lddt: float = 0.0
+    artifact_ref: ArtifactRef | dict[str, Any] | str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Convert to dictionary representation."""
+        db_val = self.database.value if isinstance(self.database, FoldseekDatabase) else str(self.database)
+        result: dict[str, Any] = {
+            "target_id": self.target_id,
+            "database": db_val,
+            "prob": self.prob,
+            "evalue": self.evalue,
+            "tm_score": self.tm_score,
+            "lddt": self.lddt,
+        }
+        if self.artifact_ref is not None:
+            result["artifact_ref"] = (
+                self.artifact_ref.to_dict() if hasattr(self.artifact_ref, "to_dict") else self.artifact_ref
+            )
+        return result
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> StructuralSearchHit:
+        """Create StructuralSearchHit from dictionary."""
+        raw_db = str(data.get("database", "")).strip().lower()
+        try:
+            db: FoldseekDatabase | str = FoldseekDatabase(raw_db)
+        except ValueError:
+            db = raw_db
+        raw_ref = data.get("artifact_ref")
+        ref: ArtifactRef | dict[str, Any] | str | None = (
+            ArtifactRef.from_dict(raw_ref) if isinstance(raw_ref, dict) else raw_ref
+        )
+        return cls(
+            target_id=str(data.get("target_id", "")).strip(),
+            database=db,
+            prob=float(data.get("prob", 0.0)),
+            evalue=float(data.get("evalue", 1.0)),
+            tm_score=float(data.get("tm_score", 0.0)),
+            lddt=float(data.get("lddt", 0.0)),
+            artifact_ref=ref,
+        )
+
+
+@dataclass
+class StructuralSearchContract:
+    """Declarative contract for 3Di structural homology search (Foldseek / Multimer)."""
+
+    contract_id: str
+    query_structure: str
+    search_mode: StructuralSearchMode | str = StructuralSearchMode.MONOMER_3DI
+    databases: list[FoldseekDatabase | str] = field(default_factory=lambda: [FoldseekDatabase.AFDB50])
+    min_prob: float = 0.80
+    max_evalue: float = 1e-3
+    min_tm_score: float = 0.50
+    min_lddt: float = 0.50
+    hits: list[StructuralSearchHit] = field(default_factory=list)
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Convert to dictionary representation."""
+        mode_val = (
+            self.search_mode.value if isinstance(self.search_mode, StructuralSearchMode) else str(self.search_mode)
+        )
+        return {
+            "contract_id": self.contract_id,
+            "query_structure": self.query_structure,
+            "search_mode": mode_val,
+            "databases": [d.value if isinstance(d, FoldseekDatabase) else str(d) for d in self.databases],
+            "min_prob": self.min_prob,
+            "max_evalue": self.max_evalue,
+            "min_tm_score": self.min_tm_score,
+            "min_lddt": self.min_lddt,
+            "hits": [h.to_dict() for h in self.hits],
+            "metadata": dict(self.metadata),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> StructuralSearchContract:
+        """Create StructuralSearchContract from dictionary."""
+        raw_mode = str(data.get("search_mode", StructuralSearchMode.MONOMER_3DI.value)).strip().lower()
+        try:
+            mode: StructuralSearchMode | str = StructuralSearchMode(raw_mode)
+        except ValueError:
+            mode = raw_mode
+
+        dbs: list[FoldseekDatabase | str] = []
+        for raw_db in data.get("databases", [FoldseekDatabase.AFDB50.value]):
+            db_str = str(raw_db).strip().lower()
+            try:
+                dbs.append(FoldseekDatabase(db_str))
+            except ValueError:
+                dbs.append(db_str)
+
+        hits = [
+            h if isinstance(h, StructuralSearchHit) else StructuralSearchHit.from_dict(h)
+            for h in data.get("hits", [])
+            if isinstance(h, (dict, StructuralSearchHit))
+        ]
+        return cls(
+            contract_id=str(data.get("contract_id", data.get("name", ""))).strip(),
+            query_structure=str(data.get("query_structure", "")).strip(),
+            search_mode=mode,
+            databases=dbs,
+            min_prob=float(data.get("min_prob", 0.80)),
+            max_evalue=float(data.get("max_evalue", 1e-3)),
+            min_tm_score=float(data.get("min_tm_score", 0.50)),
+            min_lddt=float(data.get("min_lddt", 0.50)),
+            hits=hits,
+            metadata=dict(data.get("metadata", {})),
+        )
+
+
 # Export all public types
 __all__ = [
     # Enums
@@ -8167,6 +8330,10 @@ __all__ = [
     "TRNAAnticodonArchitecture",
     "TranslationEvidenceTier",
     "NonCanonicalTranslationContract",
+    "StructuralSearchMode",
+    "FoldseekDatabase",
+    "StructuralSearchHit",
+    "StructuralSearchContract",
     # Validation types
     "ValidationError",
     "ValidationResult",

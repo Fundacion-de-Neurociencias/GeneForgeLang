@@ -1,0 +1,23 @@
+# 3Di Structural Homology Search Contract (Foldseek / Foldseek-Multimer)
+# Enforces physical 3D structure input, allowlisted databases, and structural thresholds.
+
+structural_search:
+  contract_id: "protok_design_foldseek_audit_01"
+  query_structure: "structures/designed_binder.cif"
+  search_mode: "monomer_3di"
+  databases:
+    - "afdb50"
+    - "pdb100"
+    - "bfvd"
+  min_prob: 0.85
+  max_evalue: 0.001
+  min_tm_score: 0.60
+  min_lddt: 0.65
+  hits:
+    - target_id: "AF-P04637-F1-model_v4"
+      database: "afdb50"
+      prob: 0.99
+      evalue: 0.00001
+      tm_score: 0.88
+      lddt: 0.84
+      artifact_ref: "${foldseek_run.top_hit_01}"
