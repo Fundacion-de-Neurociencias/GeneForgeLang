@@ -106,6 +106,8 @@ class VariantSimulationPlugin:
                     "Parameters 'dna_sequence', 'position', and 'new_base' are required for introduce_point_mutation."
                 )
 
+            self._validate_mutation_arguments(dna_sequence, position, new_base)
+
             introduce = self._require_module_function("introduce_point_mutation")
             mutated_sequence = introduce(dna_sequence, position, new_base)
             logger.info(f"Original DNA: {dna_sequence}, Mutated DNA: {mutated_sequence}")
@@ -141,6 +143,8 @@ class VariantSimulationPlugin:
                 "for simulate_variant_effect."
             )
 
+        self._validate_mutation_arguments(dna_sequence, position, new_base)
+
         introduce = self._require_module_function("introduce_point_mutation")
         mutated_sequence = introduce(dna_sequence, position, new_base)
 
@@ -169,6 +173,21 @@ class VariantSimulationPlugin:
 
         logger.info(f"Simulated variant effect: {effect} ({dna_sequence} -> {mutated_sequence})")
         return result
+
+    @staticmethod
+    def _validate_mutation_arguments(dna_sequence, position, new_base):
+        """Validate mutation parameters against the reference sequence."""
+        if not isinstance(dna_sequence, str) or not dna_sequence:
+            raise ValueError("Parameter 'dna_sequence' must be a non-empty string.")
+        if isinstance(position, bool) or not isinstance(position, int):
+            raise ValueError("Parameter 'position' must be an integer index.")
+        if not isinstance(new_base, str) or len(new_base) != 1:
+            raise ValueError("Parameter 'new_base' must be a single nucleotide character.")
+        if position < 0 or position >= len(dna_sequence):
+            raise ValueError(
+                f"Parameter 'position' ({position}) is out of range for a sequence of "
+                f"length {len(dna_sequence)}."
+            )
 
     def _translate(self, dna_sequence: str) -> str:
         """Translate using the repository genetic code, falling back to Biopython."""
