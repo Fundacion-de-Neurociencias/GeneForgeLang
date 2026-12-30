@@ -721,6 +721,61 @@ def _require_numpy():
     return np
 
 
+def _coordinates_from_structure(structure: Any) -> Any:
+    """Extract atomic coordinates from a Biopython structure-like entity.
+
+    Accepts ``Bio.PDB`` entities (``Atom``, ``Residue``, ``Chain``, ``Model``,
+    ``Structure``) and returns their Cartesian coordinates as a float64 array of
+    shape ``[N, 3]``. Biopython is a hard requirement for this path: when it is
+    missing the call fails closed with :class:`DependencyMissingError` instead of
+    fabricating coordinates.
+    """
+    np = _require_numpy()
+
+    try:
+        from Bio.PDB import Atom, Chain, Model, Residue, Structure  # type: ignore
+    except ImportError as exc:  # pragma: no cover - depends on install extras
+        raise DependencyMissingError(
+            "Biopython is required to extract coordinates from structure objects. "
+            "Install it with `pip install biopython`."
+        ) from exc
+
+    points: list[Any] = []
+
+    if isinstance(structure, Atom):
+        points.append(structure.get_vector().get_array())
+    elif isinstance(structure, (Residue, Chain, Model, Structure)):
+        for atom in structure.get_atoms():
+            points.append(atom.get_vector().get_array())
+    else:
+        get_atoms = getattr(structure, "get_atoms", None)
+        if callable(get_atoms):
+            for atom in get_atoms():
+                points.append(atom.get_vector().get_array())
+
+    if not points:
+        raise ValueError("No atomic coordinates could be extracted from the supplied structure.")
+
+    return np.asarray(points, dtype=np.float64)
+
+
+def _as_coordinate_array(coords: Any) -> Any:
+    """Coerce *coords* into a float64 ``[N, 3]`` NumPy array.
+
+    Array-likes are converted directly. Structure objects are handled through
+    Biopython when available; anything else raises a descriptive error rather
+    than returning placeholder data.
+    """
+    np = _require_numpy()
+
+    try:
+        return np.asarray(coords, dtype=np.float64)
+    except (TypeError, ValueError):
+        pass
+
+    return _coordinates_from_structure(coords)
+
+
 def compute_pairwise_distances(coords: Any) -> Any:
     """Compute pairwise Euclidean distance matrix for 3D atomic coordinates.
 
@@ -729,14 +784,16 @@ def compute_pairwise_distances(coords: Any) -> Any:
     zero (no numerical epsilon is injected into the metric).
 
     Args:
-        coords: Array-like of shape [N, 3] representing 3D spatial points.
+        coords: Array-like of shape [N, 3] representing 3D spatial points, or a
+            Biopython structure entity (``Atom``/``Residue``/``Chain``/``Model``/
+            ``Structure``) whose atomic coordinates are used.
 
     Returns:
         Distance matrix of shape [N, N].
     """
     np = _require_numpy()
 
-    arr = np.asarray(coords, dtype=np.float64)
+    arr = _as_coordinate_array(coords)
     if arr.ndim != 2 or arr.shape[-1] != 3:
         raise ValueError(f"Expected coordinates shape [N, 3], got {arr.shape}")
 
@@ -756,7 +813,8 @@ def compute_contact_map(coords: Any, threshold: float = 8.0) -> Any:
     """Compute binary residue contact map at given distance threshold (e.g. 8.0 Angstroms).
 
     Args:
-        coords: C-alpha coordinates of shape [N, 3].
+        coords: C-alpha coordinates of shape [N, 3], or a Biopython structure
+            entity whose atomic coordinates are used.
         threshold: Distance threshold in Angstroms (default: 8.0).
 
     Returns:
