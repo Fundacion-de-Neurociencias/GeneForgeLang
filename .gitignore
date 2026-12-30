@@ -209,3 +209,4 @@ graphify-out/
 # Lean 4 build artifacts
 formal/.lake/
 !gfl-plugin-rnaseq-splam/
+!gfl-plugin-foldseek/
