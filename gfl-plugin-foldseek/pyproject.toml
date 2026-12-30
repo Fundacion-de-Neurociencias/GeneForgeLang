@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gfl-plugin-foldseek"
+version = "0.1.0"
+description = "GFL plugin for 3Di structural homology search via local Foldseek CLI or official Foldseek web API"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = ["geneforgelang>=1.0.0"]
+
+[project.optional-dependencies]
+test = ["pytest>=8.0"]
+
+[project.entry-points."gfl.plugins"]
+foldseek = "gfl_plugin_foldseek.plugin:FoldseekPlugin"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["gfl_plugin_foldseek*"]
