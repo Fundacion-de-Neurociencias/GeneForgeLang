@@ -305,9 +305,9 @@ class GFLExecutionEngine:
 
         except SimulatedInputError:
             raise
-        except ValueError as e:
+        except ValueError as exc:
             available = registry.list_generators()
-            raise ExecutionError(f"Design model '{model_name}' not available. Available: {available}")
+            raise ExecutionError(f"Design model '{model_name}' not available. Available: {available}") from exc
 
     def execute_optimize_block(
         self,
@@ -364,9 +364,11 @@ class GFLExecutionEngine:
 
         except SimulatedInputError:
             raise
-        except ValueError as e:
+        except ValueError as exc:
             available = registry.list_optimizers()
-            raise ExecutionError(f"Optimization strategy '{strategy_name}' not supported. Available: {available}")
+            raise ExecutionError(
+                f"Optimization strategy '{strategy_name}' not supported. Available: {available}"
+            ) from exc
 
 
 def execute_gfl_ast(ast: dict[str, Any], registry: PluginRegistry, allow_simulated: bool = False) -> dict[str, Any]:
