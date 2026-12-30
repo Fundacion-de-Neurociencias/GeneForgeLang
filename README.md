@@ -389,6 +389,7 @@ src/geneforgelang/
 │   ├── cell_alignment.py       # Cross-modal cell identity & taxonomy alignment gate
 │   ├── non_canonical_na.py     # Non-canonical nucleic acid target vs. agent gate
 │   ├── non_canonical_translation.py # Extended-codon & dual-anticodon tRNA recoding gate
+│   ├── structural_search.py    # Foldseek 3Di structural homology search gate
 │   └── api.py                  # Public programmatic Python API
 ├── extensions/                 # Amputable metadata-only extensions (`protein_evidence`, `interaction_evidence`)
 ├── semantic/                   # Epistemic lattice, ontology, and evidence contracts
@@ -535,6 +536,7 @@ All 36 conformance cases currently pass (0 known failures). See [tests/conforman
 | | Virtual Cell Treatment Response & Zero-Shot Drug Context (`virtual_cell`) | [`virtual_cell_treatment_response.md`](docs/geneforgelang/features/virtual_cell_treatment_response.md) |
 | | Non-Canonical Nucleic Acid Structures (`non_canonical_na`) | [`non_canonical_na_structures.md`](docs/geneforgelang/features/non_canonical_na_structures.md) |
 | | Non-Canonical Translation & Recoding (`non_canonical_translation`) | [`non_canonical_translation.md`](docs/geneforgelang/features/non_canonical_translation.md) |
+| | 3Di Structural Homology Search (`structural_search`) | [`structural_search_foldseek.md`](docs/geneforgelang/features/structural_search_foldseek.md) |
 | | Multi-Modal SynthID Bio Watermarking | [`biosecurity_watermark.md`](docs/geneforgelang/features/biosecurity_watermark.md) |
 | **Tooling & Visualization** | GF-HelixView Dynamic 2.5D DNA Helix Explorer | [`dna_helix_viewer.md`](docs/geneforgelang/features/dna_helix_viewer.md) |
 | | Graphify Static AST & Grammar Knowledge Graph | [`graphify_static_grammar_index.md`](docs/geneforgelang/features/graphify_static_grammar_index.md) |
