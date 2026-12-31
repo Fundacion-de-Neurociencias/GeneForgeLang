@@ -44,20 +44,27 @@ _REFERENCE_KEYS: dict[str, tuple[str, ...]] = {
 #: Block keys that carry a nucleotide/protein sequence.
 _SEQUENCE_KEYS: tuple[str, ...] = ("sequence", "protein_sequence", "seq", "cdna", "dna")
 
+#: Cache of successfully imported external engines (name -> module).
+_ENGINE_CACHE: dict[str, Any] = {}
+
 
 def _load_external_engine(name: str) -> Any:
     """Import an external data engine, failing closed when it is missing."""
+    if name in _ENGINE_CACHE:
+        return _ENGINE_CACHE[name]
     try:
         module_name, install_hint = _EXTERNAL_ENGINES[name]
     except KeyError:
         raise ExecutionError(f"Unknown external engine '{name}'") from None
     try:
-        return importlib.import_module(module_name)
+        module = importlib.import_module(module_name)
     except ImportError as exc:
         raise DependencyMissingError(
             f"External engine '{name}' (module '{module_name}') is required to ground "
             f"this workflow but is not installed. Install it with: {install_hint}"
         ) from exc
+    _ENGINE_CACHE[name] = module
+    return module
 
 
 def _engine_call(module: Any, names: tuple[str, ...], args: tuple[Any, ...]) -> Any:
@@ -147,11 +154,19 @@ def _as_records(records: Any) -> list[dict[str, Any]]:
 def _resolve_ensembl_gene(identifier: str) -> dict[str, Any]:
     """Resolve a gene symbol / Ensembl ID through the installed Ensembl engine."""
     ensembl = _load_external_engine("ensembl")
-    record = _engine_call(
-        ensembl,
-        ("lookup_id", "lookup", "get_gene", "fetch_gene", "gene"),
-        (identifier,),
-    )
+    try:
+        record = _engine_call(
+            ensembl,
+            ("lookup_id", "lookup", "get_gene", "fetch_gene", "gene"),
+            (identifier,),
+        )
+    except DependencyMissingError:
+        raise
+    except Exception as exc:  # engine present but query failed
+        raise ExecutionError(
+            f"Ensembl engine failed to resolve '{identifier}': {exc}. Refusing to "
+            "continue with ungrounded reference data."
+        ) from exc
     resolved = _as_mapping(record, identifier)
     if not resolved:
         raise ExecutionError(
@@ -165,22 +180,38 @@ def _resolve_ensembl_gene(identifier: str) -> dict[str, Any]:
 def _fetch_clinvar_records(query: str) -> list[dict[str, Any]]:
     """Fetch ClinVar records for a variant/gene query from the installed engine."""
     clinvar = _load_external_engine("clinvar")
-    records = _engine_call(
-        clinvar,
-        ("fetch_variants", "get_variants", "search", "query", "fetch"),
-        (query,),
-    )
+    try:
+        records = _engine_call(
+            clinvar,
+            ("fetch_variants", "get_variants", "search", "query", "fetch"),
+            (query,),
+        )
+    except DependencyMissingError:
+        raise
+    except Exception as exc:  # engine present but query failed
+        raise ExecutionError(
+            f"ClinVar engine failed for query '{query}': {exc}. Refusing to "
+            "continue with ungrounded reference data."
+        ) from exc
     return _as_records(records)
 
 
 def _fetch_gnomad_frequencies(query: str) -> list[dict[str, Any]]:
     """Fetch gnomAD allele-frequency records from the installed engine."""
     gnomad = _load_external_engine("gnomad")
-    records = _engine_call(
-        gnomad,
-        ("fetch_frequencies", "get_frequencies", "fetch_variant", "query", "fetch"),
-        (query,),
-    )
+    try:
+        records = _engine_call(
+            gnomad,
+            ("fetch_frequencies", "get_frequencies", "fetch_variant", "query", "fetch"),
+            (query,),
+        )
+    except DependencyMissingError:
+        raise
+    except Exception as exc:  # engine present but query failed
+        raise ExecutionError(
+            f"gnomAD engine failed for query '{query}': {exc}. Refusing to "
+            "continue with ungrounded reference data."
+        ) from exc
     return _as_records(records)
 
 
@@ -191,7 +222,15 @@ def _validate_sequence(sequence: str) -> dict[str, Any]:
         raise ExecutionError("Empty sequence supplied for grounding; nothing to validate.")
 
     bio = _load_external_engine("biopython")
-    seq = bio.Seq(text)
+    try:
+        seq = bio.Seq(text)
+    except DependencyMissingError:
+        raise
+    except Exception as exc:  # malformed sequence for the Biopython alphabet
+        raise ExecutionError(
+            f"Biopython could not parse the supplied sequence: {exc}. Refusing to "
+            "continue with ungrounded sequence data."
+        ) from exc
     report: dict[str, Any] = {
         "length": len(seq),
         "alphabet": str(getattr(seq, "alphabet", "")),
