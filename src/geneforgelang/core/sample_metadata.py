@@ -26,6 +26,10 @@ _SYNTHETIC_PLACEHOLDER_PATTERN = re.compile(
 )
 _VALID_REPOSITORIES = {r.value for r in ProteomicsRepository}
 
+# Real, externally resolvable citation forms (no fabricated identifiers accepted).
+_PMID_PATTERN = re.compile(r"^(?:pmid:\s*)?[0-9]{1,9}$", re.IGNORECASE)
+_DOI_PATTERN = re.compile(r"^(?:doi:\s*)?10\.[0-9]{4,9}/\S+$", re.IGNORECASE)
+
 
 @dataclass
 class SDRFAuditReport:
@@ -85,10 +89,21 @@ class SampleMetadataAuditor:
             cleaned = str(citation).strip()
             if not cleaned:
                 violations.append("source_citations contains an empty citation entry.")
-            elif _SYNTHETIC_PLACEHOLDER_PATTERN.match(cleaned):
+                continue
+            if _SYNTHETIC_PLACEHOLDER_PATTERN.match(cleaned):
                 violations.append(
                     f"source_citations entry '{cleaned}' is a placeholder; "
                     "cite a real PMID, DOI, or ProteomeXchange record."
+                )
+                continue
+            if not (
+                _ACCESSION_PATTERN.match(cleaned)
+                or _PMID_PATTERN.match(cleaned)
+                or _DOI_PATTERN.match(cleaned)
+            ):
+                violations.append(
+                    f"source_citations entry '{cleaned}' is not a resolvable citation; "
+                    "expected a PMID, a DOI (10.NNNN/suffix), or a PX accession."
                 )
 
         if not contract.samples:
