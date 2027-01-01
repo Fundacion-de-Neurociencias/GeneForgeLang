@@ -67,6 +67,18 @@ def _load_external_engine(name: str) -> Any:
     return module
 
 
+def _load_external_submodule(name: str, submodule: str) -> Any:
+    """Import a submodule of an external engine, failing closed when unavailable."""
+    _load_external_engine(name)
+    try:
+        return importlib.import_module(f"{submodule}")
+    except ImportError as exc:
+        raise DependencyMissingError(
+            f"External engine '{name}' is installed but submodule '{submodule}' is "
+            "unavailable; reinstall the package to ground this workflow."
+        ) from exc
+
+
 def _engine_call(module: Any, names: tuple[str, ...], args: tuple[Any, ...]) -> Any:
     """Call the first available entry point exposed by an installed engine."""
     for name in names:
@@ -221,9 +233,15 @@ def _validate_sequence(sequence: str) -> dict[str, Any]:
     if not text:
         raise ExecutionError("Empty sequence supplied for grounding; nothing to validate.")
 
-    bio = _load_external_engine("biopython")
+    bio_seq = _load_external_submodule("biopython", "Bio.Seq")
+    seq_class = getattr(bio_seq, "Seq", None)
+    if not callable(seq_class):
+        raise DependencyMissingError(
+            "Biopython is installed but 'Bio.Seq.Seq' is unavailable; reinstall "
+            "biopython to validate sequence data."
+        )
     try:
-        seq = bio.Seq(text)
+        seq = seq_class(text)
     except DependencyMissingError:
         raise
     except Exception as exc:  # malformed sequence for the Biopython alphabet
@@ -235,13 +253,7 @@ def _validate_sequence(sequence: str) -> dict[str, Any]:
         "length": len(seq),
         "alphabet": str(getattr(seq, "alphabet", "")),
     }
-    try:
-        seq_utils = importlib.import_module("Bio.SeqUtils")
-    except ImportError as exc:
-        raise DependencyMissingError(
-            "Biopython is installed but 'Bio.SeqUtils' is unavailable; reinstall "
-            "biopython to compute sequence properties."
-        ) from exc
+    seq_utils = _load_external_submodule("biopython", "Bio.SeqUtils")
 
     molecular_weight = getattr(seq_utils, "molecular_weight", None)
     if callable(molecular_weight):
